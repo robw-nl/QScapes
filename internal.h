@@ -36,7 +36,7 @@
 #define PS_CUST_IDLE 0
 #define PS_CUST_READY 1
 #define PS_CUST_DRAINING 2
-#define PS_ACCENT_GUARD_SEC 2.5
+#define PS_ACCENT_GUARD_SEC 4.5
 
 #define PS_REC_RING_FRAMES 131072u
 #define PS_REC_RING_MASK (PS_REC_RING_FRAMES - 1u)
@@ -75,7 +75,8 @@ static inline double ps_rand_angle(uint32_t *st) {
 }
 
 static inline int ps_win_size_from_idx(int idx) {
-    return (idx == PS_WIN_16384) ? 16384 : 32768;
+    (void)idx;
+    return PS_MAX_WIN;
 }
 
 /** @brief Computes shortest semitone transposition [-6..+5] from detected pitch class to target key. */
@@ -154,9 +155,26 @@ typedef struct {
     double drift_timer;
     double cur_hold_sec;
     int drift_idx;
+    int drift_mid_fired;
     int last_drift_on;
     double *ola_l;
     double *ola_r;
+    double *xf_ola_l;
+    double *xf_ola_r;
+    int harm_init;
+    int last_target_key;
+    int last_scale_mode;
+    int last_modal_sieve;
+    float last_key_shift;
+    float last_drift_semi;
+    int xf_active;
+    uint32_t xf_pos;
+    uint32_t xf_len;
+    int xf_target_key;
+    uint16_t xf_scale_mask;
+    int xf_modal_sieve;
+    float xf_key_shift;
+    float xf_drift_semi;
 } PsLayerWorker;
 
 /** @brief Single Schroeder all-pass diffuser stage for Hall Reverb. */
@@ -195,8 +213,8 @@ typedef struct {
     float dis_hpf_xl, dis_hpf_yl;
     float dis_hpf_xr, dis_hpf_yr;
 
-    float d_lp_l[4];
-    float d_lp_r[4];
+    float d_lp_l[6];
+    float d_lp_r[6];
 } PsFXDSP;
 
 /** @brief Precomputed per-block FX coefficients shared by live RT and offline export. */
@@ -312,19 +330,24 @@ typedef struct {
     PsMelVoiceDSP v[PS_MEL_VOICE_COUNT];
 } PsMelodicDSP;
 
-/** @brief Single playback voice for Layer D2 Custom Sample Accent overlaps. */
+/** @brief Single playback voice for Layer D Custom Sample Accent overlaps. */
 typedef struct {
     int active;
     double pos;
     float vel;
 } PsCustomVoice;
 
-/** @brief RT-safe state for Layer D2 Custom Sample (Accent & Loop modes). */
+/** @brief RT-safe state for Layer D Custom Sample (Accent & Loop modes). */
 typedef struct {
     uint32_t last_gen;
     int last_loop;
     double loop_pos;
     float loop_fade;
+    uint32_t loop_wraps;
+    float wide_lp_l;
+    float wide_lp_r;
+    float wide_lp2_l;
+    float wide_lp2_r;
     double trig_timer;
     double next_trig_sec;
     float last_spacing;
@@ -334,18 +357,23 @@ typedef struct {
     double rep_next_sec;
     float rep_vel;
     int next_voice;
+    int was_playing;
+    int drift_pending;
+    uint32_t accent_done;
     PsCustomVoice voices[PS_CUSTOM_VOICES];
 } PsCustomDSP;
 
 struct PsEngine {
     PsParams params;
-    double sample_rate;
+    _Atomic int sample_rate;
+    void *rb_keepalive;
 
     PsLayerSource src[PS_LAYER_COUNT];
     pthread_mutex_t fftw_plan_lock; /**< Serializes FFTW3 plan create/destroy between UI and workers */
     pthread_mutex_t custom_io_lock; /**< Serializes UI custom load/clear against offline export snapshots (never RT) */
 
     pthread_t worker;
+    pthread_t pitch_worker;
     _Atomic int stop_worker;
 
     float ring_l[PS_LAYER_COUNT][PS_RING_FRAMES];
@@ -364,16 +392,26 @@ struct PsEngine {
 
     float *custom_l[PS_CUSTOM_SLOTS];
     float *custom_r[PS_CUSTOM_SLOTS];
+    float *custom_orig_l[PS_CUSTOM_SLOTS];
+    float *custom_orig_r[PS_CUSTOM_SLOTS];
+    float *custom_shift_l[PS_CUSTOM_SLOTS];
+    float *custom_shift_r[PS_CUSTOM_SLOTS];
     uint64_t custom_frames[PS_CUSTOM_SLOTS];
     uint64_t custom_accent_frames[PS_CUSTOM_SLOTS];
     double custom_sr[PS_CUSTOM_SLOTS];
     uint32_t custom_gen[PS_CUSTOM_SLOTS];
+    _Atomic int custom_shift_semi[PS_CUSTOM_SLOTS];
     _Atomic int custom_state[PS_CUSTOM_SLOTS];
     _Atomic int custom_rt_busy[PS_CUSTOM_SLOTS];
+    _Atomic int custom_pitch_mute[PS_CUSTOM_SLOTS];
+    _Atomic float custom_pitch_gain[PS_CUSTOM_SLOTS];
+    _Atomic int custom_accent_busy[PS_CUSTOM_SLOTS];
+    _Atomic float custom_duration_sec[PS_CUSTOM_SLOTS];
 
     PsRecorder *rec;
     _Atomic int rec_state;
     _Atomic int rec_rt_busy;
+    uint64_t last_rec_dropped;
 
     float smooth_vol;
     float smooth_gain_a;
@@ -383,30 +421,38 @@ struct PsEngine {
     float mute_fade[PS_LAYER_COUNT];
     float swap_fade[PS_LAYER_COUNT];
     float custom_swap_fade[PS_CUSTOM_SLOTS];
+    float custom_pitch_fade[PS_CUSTOM_SLOTS];
     float custom_mute_fade[PS_CUSTOM_SLOTS];
+    float mel_solo_fade;
     double breathe_phase_a;
     double breathe_phase_b;
     double swell_phase;
     double swell_period_sec;
     uint32_t last_drift_seq;
+    uint32_t last_drift_mid_seq;
     uint32_t rt_stop_seq;
     int rt_flush_pending;
     int mel_audition[PS_MEL_VOICE_COUNT];
     int cust_audition[PS_CUSTOM_SLOTS];
     int drift_turn;
+    int drift_turn_d;
     double accent_guard_sec;
     int last_accent_slot;
     uint32_t rt_rng;
     float peak_l;
     float peak_r;
+    float rms_l;
+    float rms_r;
+    float beat_env_slow;
+    float beat_pulse;
 };
 
 /** @brief Scales all-pass and FDN prime delay lengths for the active sample rate. */
 void ps_fx_configure_lengths(PsFXDSP *fx, double sample_rate);
 
-/** @brief Precomputes per-block Reverb/Delay and Layer D Tone coefficients for live RT or offline render. */
+/** @brief Precomputes per-block Reverb/Delay, Space Tone, and Layer D Tone coefficients for live RT or offline render. */
 void ps_fx_prepare_block(PsFXBlockCfg *cfg, double sample_rate, int fx_target, float rev_mix, float rev_decay, float dly_mix, float dly_ms, float dly_fb,
-                         float d_tone_hz);
+                         float space_tone, float d_tone_hz);
 
 /** @brief Processes one stereo sample through Modulated Ping-Pong Delay + FDN Hall Reverb (RT-safe). */
 void ps_fx_process_sample(PsFXDSP *fx, const PsFXBlockCfg *cfg, float fx_in_l, float fx_in_r, float bed_l, float bed_r, float cloop_l, float cloop_r,
@@ -424,18 +470,19 @@ void ps_waves_process_sample(PsWavesDSP *w, int variant, uint32_t *rng, double s
 /** @brief Renders one stereo sample of Running Creek (1 = Forest Creek, 2 = Mountain Brook, RT-safe). */
 void ps_creek_process_sample(PsCreekDSP *c, int variant, uint32_t *rng, double sr, float *out_l, float *out_r);
 
-/** @brief Renders one stereo sample of all 4 independent Layer D1 voices with cross-voice tonal clash guard (RT-safe). */
+/** @brief Renders one stereo sample of all 4 independent Layer E voices with drift-locked harmony and clash guard (RT-safe). */
 void ps_melodic_process_sample(PsMelodicDSP *m, const PsMelVoiceCfg cfg[PS_MEL_VOICE_COUNT], int target_key, int scale_mode, int randomize, int any_drift_on,
-                               int allow_auto, double *guard_sec, int *last_slot, uint32_t *rng, double sr, float *out_dry_l, float *out_dry_r, float *out_fx_l,
-                               float *out_fx_r);
+                               int active_drift_semi, int allow_auto, double *guard_sec, int *last_slot, uint32_t *rng, double sr, float *out_dry_l,
+                               float *out_dry_r, float *out_rev_l, float *out_rev_r, float *out_fx_l, float *out_fx_r);
 
 /** @brief Pushes one stereo sample from the RT audio callback into the lock-free recorder SPSC ring. */
 void ps_rec_push_sample(PsRecorder *rec, float l, float r);
 
-/** @brief Renders one stereo sample of a Layer D custom sample slot with cross-slot clash guard (RT-safe). */
+/** @brief Renders one stereo sample of a Layer D custom sample slot with quiet-gap timing, Drift Midpoint trigger, and 2-pole Wide expander (RT-safe). */
 void ps_custom_process_sample(PsCustomDSP *c, const float *sl, const float *sr_buf, uint64_t frames, uint64_t accent_frames, double src_sr, uint32_t gen,
-                              int loop_mode, double pitch_ratio, int randomize, float spacing_sec, int repeats, int on_drift_only, int manual_trig,
-                              int drift_trig, int slot_id, double *guard_sec, int *last_slot, uint32_t *rng, double sr, float *out_l, float *out_r);
+                              int loop_mode, int wide, int on_drift, int any_drift_on, int drift_trig, double pitch_ratio, int randomize, float spacing_sec,
+                              int repeats, int manual_trig, int slot_id, double *guard_sec, int *last_slot, uint32_t *rng, double sr, float *out_l,
+                              float *out_r);
 
 /** @brief Estimates dominant root pitch class (0..11) via multi-window FFT chroma histogram (off-RT). */
 int ps_detect_root_pitch(PsEngine *eng, const float *sl, const float *sr_buf, uint64_t frames, double sr);
@@ -444,23 +491,75 @@ int ps_detect_root_pitch(PsEngine *eng, const float *sl, const float *sr_buf, ui
 void ps_spectral_shape_and_rand(fftw_complex *spec_l, fftw_complex *spec_r, double *mag_l, double *mag_r, int bins, double bin_hz, float tone_hz, float hpf_hz,
                                 int modal_sieve, int target_key, uint16_t scale_mask, float shimmer, float fifth, float sub_oct, uint32_t *rng);
 
-/** @brief Advances Mode-Aware Drift state for one hop and returns active drift offset in semitones. */
-float ps_spectral_step_drift(PsLayerWorker *w, int drift_on, int scale_mode, int randomize, double hop_sec, double hold_sec, uint32_t *rng, int *out_changed);
+/** @brief Advances Mode-Aware Drift state for one hop, flagging step changes and 50% midpoint crossings. */
+float ps_spectral_step_drift(PsLayerWorker *w, int drift_on, int scale_mode, int randomize, double hop_sec, double hold_sec, uint32_t *rng, int *out_changed,
+                             int *out_mid);
 
 /** @brief Windows one PaulStretch frame with equal-power Wrap blend, advances playhead within [trim_start, trim_end], and returns normalized position. */
 float ps_spectral_fill_window(PsLayerWorker *w, const float *src_l, const float *src_r, uint64_t src_frames, double src_sr, double eng_sr, int cur_win,
                               float total_pitch, float stretch, int freeze, int ping_pong, float seek_norm, float trim_start, float trim_end, const double *win,
                               double *fft_in_l, double *fft_in_r);
 
-/** @brief Executes FFTW r2c/shape/c2r + OLA synthesis for one layer hop into a linear or ring output buffer. */
+/** @brief Executes FFTW r2c/shape/c2r + OLA synthesis for one layer hop, measuring pre-shaping spectral mood and applying Mood Follow. */
 void ps_spectral_synth_hop(PsLayerWorker *w, fftw_plan fwd_l, fftw_plan fwd_r, fftw_plan inv_l, fftw_plan inv_r, fftw_complex *spec_l, fftw_complex *spec_r,
                            double *mag_l, double *mag_r, const double *win, const double *fft_out_l, const double *fft_out_r, int cur_win, double eng_sr,
-                           int layer_idx, double lfo_time, float tone_lfo, float base_tone_hz, float hpf_hz, int modal_sieve, int target_key,
-                           uint16_t scale_mask, float shimmer, float fifth, float sub_oct, uint32_t *rng, float *out_l, float *out_r, uint32_t ring_w_idx,
-                           uint32_t ring_mask);
+                           int layer_idx, double lfo_time, float tone_lfo, float mood_follow, float cur_mood, float base_tone_hz, float hpf_hz, int modal_sieve,
+                           int target_key, uint16_t scale_mask, float shimmer, float fifth, float sub_oct, uint32_t *rng, float *out_l, float *out_r,
+                           uint32_t ring_w_idx, uint32_t ring_mask, float *out_raw_mood);
 
 /** @brief Dedicated background worker thread computing PaulStretch spectral frames into SPSC rings. */
 void *ps_worker_thread_fn(void *arg);
+
+/** @brief Off-RT helper updating Layer D1/D2 RubberBand pitch-shifted buffers when Target Key or Key Lock changes. */
+void ps_engine_sync_custom_pitch(PsEngine *eng);
+
+/** @brief Loads and normalizes an audio file to ~-18 LUFS (0.78 peak cap) into planar stereo float buffers (off-RT). */
+int ps_load_stereo_normalized(const char *path, float **out_l, float **out_r, uint64_t *out_frames, double *out_sr);
+
+/** @brief Renders a time-preserving, formant-preserved pitch-shifted stereo copy via RubberBand (off-RT). */
+int ps_rubberband_pitch_stereo(PsEngine *eng, const float *src_l, const float *src_r, uint64_t frames, double sr, int shift_semi, float **out_l,
+                               float **out_r);
+
+/** @brief Computes peak-to-RMS crest factor (clamped 1..20) for a stereo buffer (off-RT). */
+static inline float ps_calc_crest(const float *l, const float *r, uint64_t frames) {
+    if (!l || !r || frames == 0) {
+        return 1.0f;
+    }
+    double sum_sq = 0.0;
+    float peak = 0.0f;
+    for (uint64_t i = 0; i < frames; i++) {
+        float al = fabsf(l[i]);
+        float ar = fabsf(r[i]);
+        if (al > peak) {
+            peak = al;
+        }
+        if (ar > peak) {
+            peak = ar;
+        }
+        sum_sq += (double)l[i] * (double)l[i] + (double)r[i] * (double)r[i];
+    }
+    double rms = sqrt(sum_sq / (2.0 * (double)frames));
+    return (rms > 1e-6) ? ps_clampf((float)((double)peak / rms), 1.0f, 20.0f) : 1.0f;
+}
+
+/** @brief Updates fast (2.5 s) and baseline (22 s) spectral mood trackers and returns combined effective mood (0..1). */
+static inline float ps_mood_step(float *smooth_mood, float *mood_base, float hop_mood, double hop_sec) {
+    double mood_alpha = 1.0 - exp(-hop_sec / 2.5);
+    double base_alpha = 1.0 - exp(-hop_sec / 22.0);
+    *smooth_mood = ps_clampf(*smooth_mood + (float)(mood_alpha * ((double)hop_mood - (double)*smooth_mood)), 0.0f, 1.0f);
+    *mood_base = ps_clampf(*mood_base + (float)(base_alpha * ((double)hop_mood - (double)*mood_base)), 0.0f, 1.0f);
+    float rel_mood = ps_clampf(0.5f + (*smooth_mood - *mood_base) * 3.8f, 0.0f, 1.0f);
+    return ps_clampf(0.45f * (*smooth_mood) + 0.55f * rel_mood, 0.0f, 1.0f);
+}
+
+/** @brief Applies Mood Follow modulation proportionally to Post-Cloud Reverb Mix, Delay Mix, and Space Tone (RT-safe). */
+static inline void ps_mood_mod_fx(float mood, float follow, float base_rev_mix, float base_dly_mix, float base_space_tone, float *out_rev_mix,
+                                  float *out_dly_mix, float *out_space_tone) {
+    float m_dev = (ps_clampf(mood, 0.0f, 1.0f) - 0.5f) * 2.0f * ps_clampf(follow, 0.0f, 1.0f);
+    *out_rev_mix = ps_clampf(base_rev_mix * (1.0f + 0.35f * m_dev), 0.0f, 1.0f);
+    *out_dly_mix = ps_clampf(base_dly_mix * (1.0f + 0.35f * m_dev), 0.0f, 1.0f);
+    *out_space_tone = ps_clampf(base_space_tone + 0.28f * m_dev, 0.0f, 1.0f);
+}
 
 /** @brief Computes equal-power cosine crossfade gains for A <-> B balance (-1.0 .. +1.0). */
 static inline void ps_balance_gains(float bal, float *out_ga, float *out_gb) {
@@ -468,42 +567,42 @@ static inline void ps_balance_gains(float bal, float *out_ga, float *out_gb) {
     *out_gb = (bal >= 0.0f) ? 1.0f : cosf((-bal) * (float)(M_PI * 0.5));
 }
 
-/** @brief Resolves Layer D1 (Bell/Bowl/Sparkle/Thunder) vs D2/D3 On-Drift triggers without tonal clashes (RT-safe). */
-static inline void ps_pick_drift_accent(const int d1_tonal_wants[3], int d1_thunder_wants, const int d2_wants[PS_CUSTOM_SLOTS], int randomize, int *drift_turn,
-                                        uint32_t *rng, int out_mel_trig[PS_MEL_VOICE_COUNT], int out_cust_trig[PS_CUSTOM_SLOTS]) {
+/** @brief Pool E arbiter: picks strictly one Layer E voice (Bell/Bowl/Sparkle/Thunder) on a Drift Step (RT-safe). */
+static inline void ps_pick_drift_accent(const int e_wants[PS_MEL_VOICE_COUNT], int randomize, int *drift_turn, uint32_t *rng,
+                                        int out_mel_trig[PS_MEL_VOICE_COUNT]) {
+    int cand[PS_MEL_VOICE_COUNT];
+    int n = 0;
     for (int i = 0; i < PS_MEL_VOICE_COUNT; i++) {
         out_mel_trig[i] = 0;
-    }
-    for (int s = 0; s < PS_CUSTOM_SLOTS; s++) {
-        out_cust_trig[s] = 0;
-    }
-    if (d1_thunder_wants) {
-        out_mel_trig[PS_MEL_VOICE_THUNDER] = 1;
-    }
-
-    int cand[3 + PS_CUSTOM_SLOTS];
-    int n = 0;
-    for (int i = 0; i < 3; i++) {
-        if (d1_tonal_wants[i]) {
+        if (e_wants[i]) {
             cand[n++] = i;
-        }
-    }
-    for (int s = 0; s < PS_CUSTOM_SLOTS; s++) {
-        if (d2_wants[s]) {
-            cand[n++] = 3 + s;
         }
     }
     if (n == 0) {
         return;
     }
-
     int pick = (n == 1) ? cand[0] : (randomize ? cand[ps_xorshift32(rng) % (uint32_t)n] : cand[*drift_turn % n]);
     *drift_turn = (*drift_turn + 1) % 60;
-    if (pick < 3) {
-        out_mel_trig[pick] = 1;
-    } else {
-        out_cust_trig[pick - 3] = 1;
+    out_mel_trig[pick] = 1;
+}
+
+/** @brief Pool D arbiter: picks strictly one Layer D One-Shot slot (D1/D2) on a Drift Midpoint (RT-safe). */
+static inline void ps_pick_drift_custom(const int d_wants[PS_CUSTOM_SLOTS], int randomize, int *drift_turn_d, uint32_t *rng,
+                                        int out_cust_trig[PS_CUSTOM_SLOTS]) {
+    int cand[PS_CUSTOM_SLOTS];
+    int n = 0;
+    for (int s = 0; s < PS_CUSTOM_SLOTS; s++) {
+        out_cust_trig[s] = 0;
+        if (d_wants[s]) {
+            cand[n++] = s;
+        }
     }
+    if (n == 0) {
+        return;
+    }
+    int pick = (n == 1) ? cand[0] : (randomize ? cand[ps_xorshift32(rng) % (uint32_t)n] : cand[*drift_turn_d % n]);
+    *drift_turn_d = (*drift_turn_d + 1) % 60;
+    out_cust_trig[pick] = 1;
 }
 
 /** @brief Advances asynchronous breathing LFOs, Layer B swell phase/period, and accent clash guard (RT-safe). */
@@ -557,10 +656,21 @@ static inline void ps_d_tone_tick(float *st_l, float *st_r, float c, float *io_l
     *io_r = *st_r;
 }
 
-/** @brief Routes dry layers + Layer D (filtered by shared Tone LP) through Post-Cloud Space, Dissolve, and soft limiter (RT-safe). */
+/** @brief Transparent C1 soft-knee limiter: strictly 1:1 linear up to 0.80 (-1.94 dBFS), smooth tanh knee to 1.0 (RT-safe). */
+static inline float ps_soft_limit(float x) {
+    float ax = fabsf(x);
+    if (ax <= 0.80f) {
+        return x;
+    }
+    float y = 0.80f + 0.20f * tanhf((ax - 0.80f) * 5.0f);
+    return (x < 0.0f) ? -y : y;
+}
+
+/** @brief Routes dry layers + Layers D/E (filtered by shared Tone LP) through Post-Cloud Space, Dissolve, and soft-knee limiter (RT-safe). */
 static inline void ps_mix_fx_sample(PsFXDSP *fx, const PsFXBlockCfg *cfg, float d_dissolve, float master_vol, float dry_al, float dry_ar, float dry_bl,
-                                    float dry_br, float bed_l, float bed_r, float d_acc_dry_l, float d_acc_dry_r, float d_acc_fx_l, float d_acc_fx_r,
-                                    float d_loop_dry_l, float d_loop_dry_r, float d_loop_fx_l, float d_loop_fx_r, float *out_l, float *out_r) {
+                                    float dry_br, float bed_l, float bed_r, float d_acc_dry_l, float d_acc_dry_r, float d_acc_rev_l, float d_acc_rev_r,
+                                    float d_acc_fx_l, float d_acc_fx_r, float d_loop_dry_l, float d_loop_dry_r, float d_loop_fx_l, float d_loop_fx_r,
+                                    float d_cust_rd_l, float d_cust_rd_r, float *out_l, float *out_r, float *out_pre_l, float *out_pre_r) {
     float wet_l = 0.0f, wet_r = 0.0f;
     float dis_l = 0.0f, dis_r = 0.0f;
     if (fx) {
@@ -569,15 +679,19 @@ static inline void ps_mix_fx_sample(PsFXDSP *fx, const PsFXBlockCfg *cfg, float 
         ps_d_tone_tick(&fx->d_lp_l[1], &fx->d_lp_r[1], tc, &d_acc_fx_l, &d_acc_fx_r);
         ps_d_tone_tick(&fx->d_lp_l[2], &fx->d_lp_r[2], tc, &d_loop_dry_l, &d_loop_dry_r);
         ps_d_tone_tick(&fx->d_lp_l[3], &fx->d_lp_r[3], tc, &d_loop_fx_l, &d_loop_fx_r);
+        ps_d_tone_tick(&fx->d_lp_l[4], &fx->d_lp_r[4], tc, &d_cust_rd_l, &d_cust_rd_r);
+        ps_d_tone_tick(&fx->d_lp_l[5], &fx->d_lp_r[5], tc, &d_acc_rev_l, &d_acc_rev_r);
 
         float fx_in_l = (cfg->fx_target == 2) ? (dry_al + dry_bl) : ((cfg->fx_target == 1) ? dry_bl : 0.0f);
         float fx_in_r = (cfg->fx_target == 2) ? (dry_ar + dry_br) : ((cfg->fx_target == 1) ? dry_br : 0.0f);
-        fx_in_l += d_acc_fx_l;
-        fx_in_r += d_acc_fx_r;
-        ps_fx_process_sample(fx, cfg, fx_in_l, fx_in_r, bed_l, bed_r, d_loop_fx_l, d_loop_fx_r, &wet_l, &wet_r);
+        fx_in_l += d_acc_fx_l + d_cust_rd_l * 0.25f;
+        fx_in_r += d_acc_fx_r + d_cust_rd_r * 0.25f;
+        float rev_only_l = d_loop_fx_l * 0.22f + d_acc_rev_l;
+        float rev_only_r = d_loop_fx_r * 0.22f + d_acc_rev_r;
+        ps_fx_process_sample(fx, cfg, fx_in_l, fx_in_r, bed_l, bed_r, rev_only_l, rev_only_r, &wet_l, &wet_r);
 
-        float dis_in_l = d_acc_dry_l + d_acc_fx_l;
-        float dis_in_r = d_acc_dry_r + d_acc_fx_r;
+        float dis_in_l = d_acc_dry_l + d_acc_rev_l + d_acc_fx_l;
+        float dis_in_r = d_acc_dry_r + d_acc_rev_r + d_acc_fx_r;
         ps_dissolve_process_sample(fx, dis_in_l, dis_in_r, d_dissolve, cfg->dis_hpf_r, &dis_l, &dis_r);
     }
 
@@ -586,8 +700,18 @@ static inline void ps_mix_fx_sample(PsFXDSP *fx, const PsFXBlockCfg *cfg, float 
     float out_dry_r = (cfg->fx_target == 2) ? ((dry_ar + dry_br) * dry_g) : ((cfg->fx_target == 1) ? (dry_ar + dry_br * dry_g) : (dry_ar + dry_br));
     float acc_fx_dry_g = 0.55f + 0.45f * dry_g;
 
-    *out_l = tanhf((out_dry_l + bed_l + d_acc_dry_l + d_acc_fx_l * acc_fx_dry_g + d_loop_dry_l + d_loop_fx_l + wet_l + dis_l) * master_vol);
-    *out_r = tanhf((out_dry_r + bed_r + d_acc_dry_r + d_acc_fx_r * acc_fx_dry_g + d_loop_dry_r + d_loop_fx_r + wet_r + dis_r) * master_vol);
+    float pre_l =
+    (out_dry_l + bed_l + d_acc_dry_l + (d_acc_rev_l + d_acc_fx_l) * acc_fx_dry_g + d_loop_dry_l + d_loop_fx_l + d_cust_rd_l + wet_l + dis_l) * master_vol;
+    float pre_r =
+    (out_dry_r + bed_r + d_acc_dry_r + (d_acc_rev_r + d_acc_fx_r) * acc_fx_dry_g + d_loop_dry_r + d_loop_fx_r + d_cust_rd_r + wet_r + dis_r) * master_vol;
+    if (out_pre_l) {
+        *out_pre_l = pre_l;
+    }
+    if (out_pre_r) {
+        *out_pre_r = pre_r;
+    }
+    *out_l = ps_soft_limit(pre_l);
+    *out_r = ps_soft_limit(pre_r);
 }
 
 #endif

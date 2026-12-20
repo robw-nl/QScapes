@@ -81,21 +81,22 @@ void ps_fx_configure_lengths(PsFXDSP *fx, double sample_rate) {
 }
 
 void ps_fx_prepare_block(PsFXBlockCfg *cfg, double sample_rate, int fx_target, float rev_mix, float rev_decay, float dly_mix, float dly_ms, float dly_fb,
-                         float d_tone_hz) {
+                         float space_tone, float d_tone_hz) {
     double inv_sr = 1.0 / sample_rate;
+    float st = ps_clampf(space_tone, 0.0f, 1.0f);
     cfg->fx_target = fx_target;
     cfg->rev_mix = rev_mix;
     cfg->dly_mix = dly_mix;
     cfg->fx_dry_g = 1.0f - ((rev_mix > dly_mix) ? rev_mix : dly_mix);
     cfg->dly_fb = dly_fb;
     cfg->fdn_fb = 0.58f + (0.38f * rev_decay);
-    cfg->fdn_lp_c = 0.66f;
+    cfg->fdn_lp_c = ps_clampf(0.18f + 0.80f * st, 0.12f, 0.98f);
     cfg->rev_hpf_r = expf((float)(-PS_TWO_PI * 110.0 * inv_sr));
     cfg->dis_hpf_r = expf((float)(-PS_TWO_PI * 85.0 * inv_sr));
     cfg->d_tone_c = (d_tone_hz >= 13950.0f) ? 1.0f : (1.0f - expf((float)(-PS_TWO_PI * (double)ps_clampf(d_tone_hz, 400.0f, 14000.0f) * inv_sr)));
     cfg->target_dly = ps_clampf((float)((double)dly_ms * 0.001 * sample_rate), 128.0f, (float)(PS_FX_DLY_MAX - 256u));
     cfg->dly_tc = 1.0f - expf((float)(-1.0 / (0.080 * sample_rate)));
-    cfg->dly_lp_c = 0.78f;
+    cfg->dly_lp_c = ps_clampf(0.33f + 0.75f * st, 0.18f, 0.98f);
     cfg->fx_mod_inc = 0.23 * inv_sr;
     cfg->fx_mod_depth = (float)(0.0022 * sample_rate);
 }
@@ -128,8 +129,8 @@ void ps_fx_process_sample(PsFXDSP *fx, const PsFXBlockCfg *cfg, float fx_in_l, f
 
     /* Stereo Hall Reverb (50% Delay cascade + subtle bed/loop room glue) */
     float rev_bed = (cfg->fx_target != 0) ? 0.18f : 0.0f;
-    float rin_l = fx_in_l + dly_out_l * 0.50f + bed_l * rev_bed + cloop_l * 0.22f;
-    float rin_r = fx_in_r + dly_out_r * 0.50f + bed_r * rev_bed + cloop_r * 0.22f;
+    float rin_l = fx_in_l + dly_out_l * 0.50f + bed_l * rev_bed + cloop_l;
+    float rin_r = fx_in_r + dly_out_r * 0.50f + bed_r * rev_bed + cloop_r;
 
     float rh_l = rin_l - fx->rev_hpf_xl + cfg->rev_hpf_r * fx->rev_hpf_yl;
     fx->rev_hpf_xl = rin_l;
@@ -406,18 +407,18 @@ void ps_creek_process_sample(PsCreekDSP *c, int variant, uint32_t *rng, double s
     *out_r = c->hp_yr * (bg_lo + bg_mod * mod_r) + bub_r;
 }
 
-/** @brief Triggers a single independent Layer D1 voice (variants 1..3) with calibrated loudness trims (RT-safe). */
-static void melodic_voice_trigger(PsMelVoiceDSP *vd, int voice_idx, int variant, int target_key, int scale_mode, int randomize, float vel, uint32_t *rng,
-                                  double sr) {
-    static const double BELL_RATIOS[PS_LC_PARTIALS] = {1.0, 2.0, 2.756, 3.004, 4.07, 5.404};
-    static const float BELL_AMPS[PS_LC_PARTIALS] = {0.40f, 0.23f, 0.15f, 0.10f, 0.065f, 0.035f};
+/** @brief Triggers a single independent Layer E voice (variants 1..3) with drift-locked consonance and calibrated trims (RT-safe). */
+static void melodic_voice_trigger(PsMelVoiceDSP *vd, int voice_idx, int variant, int target_key, int scale_mode, int randomize, int drift_locked,
+                                  int active_drift_semi, float vel, uint32_t *rng, double sr) {
+    static const double BELL_RATIOS[PS_LC_PARTIALS] = {1.0, 2.0, 3.0, 3.004, 4.006, 6.008};
+    static const float BELL_AMPS[PS_LC_PARTIALS] = {0.40f, 0.23f, 0.14f, 0.10f, 0.065f, 0.035f};
     static const float BELL_TAUS[PS_LC_PARTIALS] = {3.2f, 2.1f, 1.35f, 0.90f, 0.50f, 0.28f};
     static const float TEMPLE_TAUS[PS_LC_PARTIALS] = {5.8f, 4.2f, 2.8f, 1.9f, 1.1f, 0.65f};
     static const double GLASS_RATIOS[PS_LC_PARTIALS] = {1.0, 2.0, 3.0, 4.006, 5.012, 6.020};
     static const float GLASS_AMPS[PS_LC_PARTIALS] = {0.38f, 0.20f, 0.12f, 0.08f, 0.045f, 0.025f};
     static const float GLASS_TAUS[PS_LC_PARTIALS] = {2.6f, 1.9f, 1.3f, 0.90f, 0.55f, 0.35f};
 
-    static const double BOWL_RATIOS[PS_LC_PARTIALS] = {1.0, 1.0028, 2.76, 2.766, 5.40, 5.412};
+    static const double BOWL_RATIOS[PS_LC_PARTIALS] = {1.0, 1.0024, 2.0, 2.004, 3.0, 3.005};
     static const float BOWL_AMPS[PS_LC_PARTIALS] = {0.28f, 0.26f, 0.12f, 0.11f, 0.040f, 0.036f};
     static const float BOWL_TAUS[PS_LC_PARTIALS] = {5.6f, 5.3f, 3.5f, 3.2f, 1.6f, 1.5f};
     static const double CBOWL_RATIOS[PS_LC_PARTIALS] = {1.0, 1.0018, 1.500, 1.5025, 2.000, 2.003};
@@ -425,9 +426,9 @@ static void melodic_voice_trigger(PsMelVoiceDSP *vd, int voice_idx, int variant,
     static const float CBOWL_TAUS[PS_LC_PARTIALS] = {6.2f, 5.9f, 4.0f, 3.8f, 2.5f, 2.4f};
     static const float TBOWL_TAUS[PS_LC_PARTIALS] = {8.2f, 7.8f, 5.0f, 4.6f, 2.4f, 2.2f};
 
-    static const double SPK_RATIOS[PS_LC_PARTIALS] = {1.0, 1.500, 2.002, 3.005, 4.000, 6.012};
-    static const float SPK_AMPS[PS_LC_PARTIALS] = {0.30f, 0.18f, 0.16f, 0.10f, 0.07f, 0.04f};
-    static const float SPK_TAUS[PS_LC_PARTIALS] = {1.45f, 1.10f, 0.85f, 0.55f, 0.35f, 0.22f};
+    static const double SPK_RATIOS[PS_LC_PARTIALS] = {1.0, 1.003, 2.0, 2.004, 3.0, 4.0};
+    static const float SPK_AMPS[PS_LC_PARTIALS] = {0.42f, 0.28f, 0.11f, 0.07f, 0.025f, 0.010f};
+    static const float SPK_TAUS[PS_LC_PARTIALS] = {2.20f, 2.05f, 1.35f, 1.25f, 0.65f, 0.35f};
     static const float CHIME_TAUS[PS_LC_PARTIALS] = {2.4f, 1.8f, 1.25f, 0.80f, 0.45f, 0.26f};
     static const float DEW_AMPS[PS_LC_PARTIALS] = {0.48f, 0.16f, 0.06f, 0.025f, 0.010f, 0.005f};
     static const float DEW_TAUS[PS_LC_PARTIALS] = {1.15f, 0.70f, 0.40f, 0.24f, 0.15f, 0.10f};
@@ -462,13 +463,31 @@ static void melodic_voice_trigger(PsMelVoiceDSP *vd, int voice_idx, int variant,
         scale_mode = PS_SCALE_MINOR;
     }
 
-    int step = vd->note_step;
-    if (randomize || voice_idx == PS_MEL_VOICE_SPARKLE) {
-        step = (int)(ps_xorshift32(rng) % (uint32_t)PS_DRIFT_STEPS);
+    int semi = 0;
+    if (drift_locked) {
+        static const int CONS_STEPS[3] = {0, 7, 12};
+        int cidx;
+        if (randomize || voice_idx == PS_MEL_VOICE_SPARKLE) {
+            cidx = (int)(ps_xorshift32(rng) % 3u);
+        } else {
+            cidx = vd->note_step % 3;
+            vd->note_step = (vd->note_step + 1) % 3;
+        }
+        int cand = active_drift_semi + CONS_STEPS[cidx];
+        int rel_pc = ((cand % 12) + 12) % 12;
+        if ((PS_SCALE_MASKS[scale_mode] & (1u << rel_pc)) == 0u) {
+            cand = active_drift_semi + ((cidx == 1) ? 12 : 0);
+        }
+        semi = cand;
     } else {
-        vd->note_step = (vd->note_step + 1) % PS_DRIFT_STEPS;
+        int step = vd->note_step;
+        if (randomize || voice_idx == PS_MEL_VOICE_SPARKLE) {
+            step = (int)(ps_xorshift32(rng) % (uint32_t)PS_DRIFT_STEPS);
+        } else {
+            vd->note_step = (vd->note_step + 1) % PS_DRIFT_STEPS;
+        }
+        semi = (int)PS_MODE_DRIFT_STEPS[scale_mode][step];
     }
-    int semi = (int)PS_MODE_DRIFT_STEPS[scale_mode][step];
 
     const double *ratios = BELL_RATIOS;
     const float *amps = BELL_AMPS;
@@ -478,7 +497,7 @@ static void melodic_voice_trigger(PsMelVoiceDSP *vd, int voice_idx, int variant,
     int midi = 60 + target_key + semi;
 
     if (voice_idx == PS_MEL_VOICE_BELL) {
-        if (var == 2) {
+        if (var == 1) {
             midi = 48 + target_key + semi;
             while (midi > 72) {
                 midi -= 12;
@@ -516,7 +535,18 @@ static void melodic_voice_trigger(PsMelVoiceDSP *vd, int voice_idx, int variant,
         taus = BOWL_TAUS;
         atk_sec = 0.220f;
         voice_trim = 0.90f;
-        if (var == 2) {
+        if (var == 1) {
+            midi = 36 + target_key + semi;
+            while (midi > 57) {
+                midi -= 12;
+            }
+            while (midi < 43) {
+                midi += 12;
+            }
+            taus = TBOWL_TAUS;
+            atk_sec = 0.300f;
+            voice_trim = 0.95f;
+        } else if (var == 3) {
             midi = 60 + target_key + semi;
             while (midi > 76) {
                 midi -= 12;
@@ -529,17 +559,6 @@ static void melodic_voice_trigger(PsMelVoiceDSP *vd, int voice_idx, int variant,
             taus = CBOWL_TAUS;
             atk_sec = 0.280f;
             voice_trim = 0.80f;
-        } else if (var == 3) {
-            midi = 36 + target_key + semi;
-            while (midi > 57) {
-                midi -= 12;
-            }
-            while (midi < 43) {
-                midi += 12;
-            }
-            taus = TBOWL_TAUS;
-            atk_sec = 0.300f;
-            voice_trim = 0.95f;
         } else {
             midi = 48 + target_key + semi;
             while (midi > 69) {
@@ -553,22 +572,9 @@ static void melodic_voice_trigger(PsMelVoiceDSP *vd, int voice_idx, int variant,
         ratios = SPK_RATIOS;
         amps = SPK_AMPS;
         taus = SPK_TAUS;
-        atk_sec = 0.0025f;
-        voice_trim = 0.85f;
+        atk_sec = 0.032f;
+        voice_trim = 0.78f;
         if (var == 2) {
-            midi = 72 + target_key + semi + (((ps_xorshift32(rng) & 1u) != 0u) ? 12 : 0);
-            while (midi > 92) {
-                midi -= 12;
-            }
-            while (midi < 72) {
-                midi += 12;
-            }
-            ratios = BELL_RATIOS;
-            amps = BELL_AMPS;
-            taus = CHIME_TAUS;
-            atk_sec = 0.005f;
-            voice_trim = 0.78f;
-        } else if (var == 3) {
             midi = 67 + target_key + semi;
             while (midi > 84) {
                 midi -= 12;
@@ -581,12 +587,25 @@ static void melodic_voice_trigger(PsMelVoiceDSP *vd, int voice_idx, int variant,
             taus = DEW_TAUS;
             atk_sec = 0.012f;
             voice_trim = 0.85f;
-        } else {
-            midi = 76 + target_key + semi + (((ps_xorshift32(rng) & 1u) != 0u) ? 12 : 0);
-            while (midi > 96) {
+        } else if (var == 3) {
+            midi = 72 + target_key + semi + (((ps_xorshift32(rng) & 1u) != 0u) ? 12 : 0);
+            while (midi > 92) {
                 midi -= 12;
             }
-            while (midi < 76) {
+            while (midi < 72) {
+                midi += 12;
+            }
+            ratios = BELL_RATIOS;
+            amps = BELL_AMPS;
+            taus = CHIME_TAUS;
+            atk_sec = 0.005f;
+            voice_trim = 0.78f;
+        } else {
+            midi = 64 + target_key + semi;
+            while (midi > 81) {
+                midi -= 12;
+            }
+            while (midi < 64) {
                 midi += 12;
             }
         }
@@ -649,13 +668,14 @@ static inline double accent_next_rep(int randomize, uint32_t *rng) {
     return randomize ? (1.4 + 1.1 * ((double)(ps_xorshift32(rng) & 0xFFFFu) / 65536.0)) : 1.85;
 }
 
-/** @brief Renders one stereo sample of all 4 independent Layer D1 voices with cross-voice tonal clash guard (RT-safe). */
+/** @brief Renders one stereo sample of all 4 independent Layer E voices with drift-locked harmony and clash guard (RT-safe). */
 void ps_melodic_process_sample(PsMelodicDSP *m, const PsMelVoiceCfg cfg[PS_MEL_VOICE_COUNT], int target_key, int scale_mode, int randomize, int any_drift_on,
-                               int allow_auto, double *guard_sec, int *last_slot, uint32_t *rng, double sr, float *out_dry_l, float *out_dry_r, float *out_fx_l,
-                               float *out_fx_r) {
-    static const double INIT_STAGGER[PS_MEL_VOICE_COUNT] = {1.5, 4.2, 7.0, 2.8};
+                               int active_drift_semi, int allow_auto, double *guard_sec, int *last_slot, uint32_t *rng, double sr, float *out_dry_l,
+                               float *out_dry_r, float *out_rev_l, float *out_rev_r, float *out_fx_l, float *out_fx_r) {
+    static const double INIT_STAGGER[PS_MEL_VOICE_COUNT] = {2.5, 8.5, 15.0, 5.5};
     double dt = 1.0 / sr;
     float dry_l = 0.0f, dry_r = 0.0f;
+    float rev_l = 0.0f, rev_r = 0.0f;
     float fx_l = 0.0f, fx_r = 0.0f;
 
     for (int v = 0; v < PS_MEL_VOICE_COUNT; v++) {
@@ -710,7 +730,7 @@ void ps_melodic_process_sample(PsMelodicDSP *m, const PsMelVoiceCfg cfg[PS_MEL_V
         }
 
         int drift_only = (vc->on_drift && any_drift_on) ? 1 : 0;
-        int cross_blocked = (!is_thunder && *last_slot != slot_id && *guard_sec < PS_ACCENT_GUARD_SEC);
+        int cross_blocked = (*last_slot != slot_id && *guard_sec < PS_ACCENT_GUARD_SEC);
         int timer_fire = (allow_auto && en && !drift_only && !cross_blocked && vd->trig_timer >= vd->next_trig_sec);
         int drift_fire = (allow_auto && en && vc->drift_trig && !cross_blocked && vd->trig_timer >= 2.0);
 
@@ -727,40 +747,38 @@ void ps_melodic_process_sample(PsMelodicDSP *m, const PsMelVoiceCfg cfg[PS_MEL_V
             vd->rep_next_sec = accent_next_rep(randomize, rng);
 
             if (v == PS_MEL_VOICE_SPARKLE) {
-                if (trig_var == 2) {
+                if (trig_var == 3) {
                     vd->spk_left = 2 + (int)(ps_xorshift32(rng) % 3u);
                     vd->spk_next_sec = 0.22 + 0.26 * ((double)(ps_xorshift32(rng) & 0xFFFFu) / 65536.0);
-                } else if (trig_var == 3) {
+                } else if (trig_var == 2) {
                     vd->spk_left = 1 + (int)(ps_xorshift32(rng) % 2u);
                     vd->spk_next_sec = 0.30 + 0.30 * ((double)(ps_xorshift32(rng) & 0xFFFFu) / 65536.0);
                 } else {
-                    vd->spk_left = 2 + (int)(ps_xorshift32(rng) % 3u);
-                    vd->spk_next_sec = 0.14 + 0.16 * ((double)(ps_xorshift32(rng) & 0xFFFFu) / 65536.0);
+                    vd->spk_left = 1 + (int)(ps_xorshift32(rng) % 2u);
+                    vd->spk_next_sec = 0.38 + 0.34 * ((double)(ps_xorshift32(rng) & 0xFFFFu) / 65536.0);
                 }
                 vd->spk_timer = 0.0;
             } else {
                 vd->spk_left = 0;
             }
 
-            melodic_voice_trigger(vd, v, trig_var, target_key, scale_mode, randomize, 1.0f, rng, sr);
-            if (!is_thunder) {
-                *guard_sec = 0.0;
-                *last_slot = slot_id;
-            }
+            melodic_voice_trigger(vd, v, trig_var, target_key, scale_mode, randomize, any_drift_on, active_drift_semi, 1.0f, rng, sr);
+            *guard_sec = 0.0;
+            *last_slot = slot_id;
         } else if (vd->spk_left > 0) {
             vd->spk_timer += dt;
             if (vd->spk_timer >= vd->spk_next_sec) {
                 vd->spk_timer = 0.0;
                 vd->spk_left--;
                 float sv = 0.55f + 0.35f * ((float)(ps_xorshift32(rng) & 0xFFu) / 255.0f);
-                if (trig_var == 2) {
+                if (trig_var == 3) {
                     vd->spk_next_sec = 0.22 + 0.28 * ((double)(ps_xorshift32(rng) & 0xFFFFu) / 65536.0);
-                } else if (trig_var == 3) {
+                } else if (trig_var == 2) {
                     vd->spk_next_sec = 0.28 + 0.32 * ((double)(ps_xorshift32(rng) & 0xFFFFu) / 65536.0);
                 } else {
-                    vd->spk_next_sec = 0.13 + 0.19 * ((double)(ps_xorshift32(rng) & 0xFFFFu) / 65536.0);
+                    vd->spk_next_sec = 0.36 + 0.36 * ((double)(ps_xorshift32(rng) & 0xFFFFu) / 65536.0);
                 }
-                melodic_voice_trigger(vd, PS_MEL_VOICE_SPARKLE, trig_var, target_key, scale_mode, randomize, sv, rng, sr);
+                melodic_voice_trigger(vd, PS_MEL_VOICE_SPARKLE, trig_var, target_key, scale_mode, randomize, any_drift_on, active_drift_semi, sv, rng, sr);
                 *guard_sec = 0.0;
                 *last_slot = slot_id;
             }
@@ -769,7 +787,7 @@ void ps_melodic_process_sample(PsMelodicDSP *m, const PsMelVoiceCfg cfg[PS_MEL_V
             if (vd->rep_timer >= vd->rep_next_sec) {
                 vd->rep_timer = 0.0;
                 vd->rep_left--;
-                melodic_voice_trigger(vd, v, trig_var, target_key, scale_mode, randomize, vd->rep_vel, rng, sr);
+                melodic_voice_trigger(vd, v, trig_var, target_key, scale_mode, randomize, any_drift_on, active_drift_semi, vd->rep_vel, rng, sr);
                 vd->rep_vel *= 0.68f;
                 vd->rep_next_sec = accent_next_rep(randomize, rng);
                 if (!is_thunder) {
@@ -847,9 +865,12 @@ void ps_melodic_process_sample(PsMelodicDSP *m, const PsMelVoiceCfg cfg[PS_MEL_V
 
         vl *= vc->level;
         vr *= vc->level;
-        if (vc->fx) {
+        if (vc->fx == 2) {
             fx_l += vl;
             fx_r += vr;
+        } else if (vc->fx == 1) {
+            rev_l += vl;
+            rev_r += vr;
         } else {
             dry_l += vl;
             dry_r += vr;
@@ -858,14 +879,17 @@ void ps_melodic_process_sample(PsMelodicDSP *m, const PsMelVoiceCfg cfg[PS_MEL_V
 
     *out_dry_l = dry_l;
     *out_dry_r = dry_r;
+    *out_rev_l = rev_l;
+    *out_rev_r = rev_r;
     *out_fx_l = fx_l;
     *out_fx_r = fx_r;
-}
+                               }
 
-/** @brief Renders one stereo sample of a Layer D custom sample slot with seamless loop crossfade and cross-slot clash guard (RT-safe). */
+/** @brief Renders one stereo sample of a Layer D custom sample slot with quiet-gap timing, Drift Midpoint trigger, and 2-pole Wide expander (RT-safe). */
 void ps_custom_process_sample(PsCustomDSP *c, const float *sl, const float *sr_buf, uint64_t frames, uint64_t accent_frames, double src_sr, uint32_t gen,
-                              int loop_mode, double pitch_ratio, int randomize, float spacing_sec, int repeats, int on_drift_only, int manual_trig,
-                              int drift_trig, int slot_id, double *guard_sec, int *last_slot, uint32_t *rng, double sr, float *out_l, float *out_r) {
+                              int loop_mode, int wide, int on_drift, int any_drift_on, int drift_trig, double pitch_ratio, int randomize, float spacing_sec,
+                              int repeats, int manual_trig, int slot_id, double *guard_sec, int *last_slot, uint32_t *rng, double sr, float *out_l,
+                              float *out_r) {
     if (!sl || !sr_buf || frames < 64) {
         *out_l = 0.0f;
         *out_r = 0.0f;
@@ -873,17 +897,28 @@ void ps_custom_process_sample(PsCustomDSP *c, const float *sl, const float *sr_b
     }
 
     if (gen != c->last_gen || loop_mode != c->last_loop) {
+        int accent_preload = (c->last_gen != 0u && !loop_mode && c->last_loop == 0);
         c->last_gen = gen;
         c->last_loop = loop_mode;
         c->loop_pos = 0.0;
         c->loop_fade = 0.0f;
-        c->trig_timer = 0.0;
-        c->next_trig_sec = (slot_id == 5) ? 7.5 : 4.5;
-        c->last_spacing = 0.0f;
-        c->last_rand = randomize;
+        c->loop_wraps = 0u;
+        c->wide_lp_l = 0.0f;
+        c->wide_lp_r = 0.0f;
+        c->wide_lp2_l = 0.0f;
+        c->wide_lp2_r = 0.0f;
         c->rep_left = 0;
         c->rep_timer = 0.0;
         c->next_voice = 0;
+        c->was_playing = 0;
+        if (!accent_preload) {
+            c->drift_pending = 0;
+            c->accent_done = 0u;
+            c->trig_timer = 0.0;
+            c->next_trig_sec = (slot_id == 5) ? 12.0 : 6.0;
+            c->last_spacing = 0.0f;
+            c->last_rand = randomize;
+        }
         for (int v = 0; v < PS_CUSTOM_VOICES; v++) {
             c->voices[v].active = 0;
             c->voices[v].pos = 0.0;
@@ -892,23 +927,27 @@ void ps_custom_process_sample(PsCustomDSP *c, const float *sl, const float *sr_b
     }
 
     double inc = (src_sr / sr) * pitch_ratio;
+    float sig_l = 0.0f, sig_r = 0.0f;
+
     if (loop_mode) {
         float l_s = 0.0f, r_s = 0.0f;
         ps_read_src_interp(sl, sr_buf, frames, c->loop_pos, &l_s, &r_s);
 
-        double xfade = 0.030 * src_sr;
+        double xfade = 0.080 * src_sr;
         if (xfade > (double)frames * 0.25) {
             xfade = (double)frames * 0.25;
         }
         double rem = (double)frames - c->loop_pos;
         if (xfade > 1.0 && rem < xfade) {
+            double wrap_p = xfade - rem;
             float wl_s = 0.0f, wr_s = 0.0f;
-            ps_read_src_interp(sl, sr_buf, frames, xfade - rem, &wl_s, &wr_s);
-            float t = (float)(rem / xfade);
-            l_s = l_s * t + wl_s * (1.0f - t);
-            r_s = r_s * t + wr_s * (1.0f - t);
+            ps_read_src_interp(sl, sr_buf, frames, wrap_p, &wl_s, &wr_s);
+            double u = 1.0 - (rem / xfade);
+            float g_out = cosf((float)(u * M_PI * 0.5));
+            float g_in = sinf((float)(u * M_PI * 0.5));
+            l_s = l_s * g_out + wl_s * g_in;
+            r_s = r_s * g_out + wr_s * g_in;
         }
-
         c->loop_pos += inc;
         if (c->loop_pos >= (double)frames) {
             double loop_span = (double)frames - ((xfade > 1.0) ? xfade : 0.0);
@@ -916,6 +955,7 @@ void ps_custom_process_sample(PsCustomDSP *c, const float *sl, const float *sr_b
                 loop_span = (double)frames;
             }
             c->loop_pos -= loop_span;
+            c->loop_wraps++;
         }
         if (c->loop_fade < 1.0f) {
             c->loop_fade += 1.0f / (float)(0.045 * sr);
@@ -923,75 +963,124 @@ void ps_custom_process_sample(PsCustomDSP *c, const float *sl, const float *sr_b
                 c->loop_fade = 1.0f;
             }
         }
-        *out_l = l_s * c->loop_fade;
-        *out_r = r_s * c->loop_fade;
-        return;
-    }
+        sig_l = l_s * c->loop_fade;
+        sig_r = r_s * c->loop_fade;
+    } else {
+        double dt = 1.0 / sr;
+        float base_wait_f = accent_sync_spacing(spacing_sec, randomize, &c->last_spacing, &c->last_rand, &c->next_trig_sec);
 
-    double dt = 1.0 / sr;
-    float base_wait_f = accent_sync_spacing(spacing_sec, randomize, &c->last_spacing, &c->last_rand, &c->next_trig_sec);
-    c->trig_timer += dt;
-    int cross_blocked = (*last_slot != slot_id && *guard_sec < PS_ACCENT_GUARD_SEC);
-    int timer_fire = (!on_drift_only && !cross_blocked && c->trig_timer >= c->next_trig_sec);
-    int drift_fire = (drift_trig && !cross_blocked && c->trig_timer >= 2.0);
+        int busy = (c->rep_left > 0);
+        for (int v = 0; v < PS_CUSTOM_VOICES && !busy; v++) {
+            if (c->voices[v].active) {
+                busy = 1;
+            }
+        }
+        if (!busy) {
+            c->trig_timer += dt;
+        }
 
-    if (manual_trig || drift_fire || timer_fire) {
-        c->trig_timer = 0.0;
-        c->next_trig_sec = accent_next_wait((double)base_wait_f, randomize, rng);
-        int reps = (repeats < 1) ? 1 : ((repeats > 3) ? 3 : repeats);
-        c->rep_left = reps - 1;
-        c->rep_timer = 0.0;
-        c->rep_vel = 0.68f;
-        c->rep_next_sec = accent_next_rep(randomize, rng);
+        int drift_only = (on_drift && any_drift_on) ? 1 : 0;
+        if (drift_trig && drift_only) {
+            c->drift_pending = 1;
+        }
+        if (!drift_only) {
+            c->drift_pending = 0;
+        }
+        int cross_blocked = (*last_slot != slot_id && *guard_sec < PS_ACCENT_GUARD_SEC);
+        int timer_fire = (!busy && !drift_only && !cross_blocked && c->trig_timer >= c->next_trig_sec);
+        int drift_fire = (!busy && c->drift_pending && !cross_blocked && c->trig_timer >= 2.0);
 
-        int v = c->next_voice;
-        c->next_voice = (c->next_voice + 1) % PS_CUSTOM_VOICES;
-        c->voices[v].active = 1;
-        c->voices[v].pos = 0.0;
-        c->voices[v].vel = 1.0f;
-        *guard_sec = 0.0;
-        *last_slot = slot_id;
-    } else if (c->rep_left > 0) {
-        c->rep_timer += dt;
-        if (c->rep_timer >= c->rep_next_sec) {
+        if (manual_trig || drift_fire || timer_fire) {
+            c->drift_pending = 0;
+            c->trig_timer = 0.0;
+            c->next_trig_sec = accent_next_wait((double)base_wait_f, randomize, rng);
+            int reps = (repeats < 1) ? 1 : ((repeats > 3) ? 3 : repeats);
+            c->rep_left = reps - 1;
             c->rep_timer = 0.0;
-            c->rep_left--;
+            c->rep_vel = 0.68f;
+            c->rep_next_sec = accent_next_rep(randomize, rng);
+
             int v = c->next_voice;
             c->next_voice = (c->next_voice + 1) % PS_CUSTOM_VOICES;
             c->voices[v].active = 1;
             c->voices[v].pos = 0.0;
-            c->voices[v].vel = c->rep_vel;
-            c->rep_vel *= 0.68f;
-            c->rep_next_sec = accent_next_rep(randomize, rng);
+            c->voices[v].vel = 1.0f;
+            c->was_playing = 1;
             *guard_sec = 0.0;
             *last_slot = slot_id;
+        } else if (c->rep_left > 0) {
+            c->rep_timer += dt;
+            if (c->rep_timer >= c->rep_next_sec) {
+                c->rep_timer = 0.0;
+                c->rep_left--;
+                int v = c->next_voice;
+                c->next_voice = (c->next_voice + 1) % PS_CUSTOM_VOICES;
+                c->voices[v].active = 1;
+                c->voices[v].pos = 0.0;
+                c->voices[v].vel = c->rep_vel;
+                c->rep_vel *= 0.68f;
+                c->rep_next_sec = accent_next_rep(randomize, rng);
+                c->was_playing = 1;
+                *guard_sec = 0.0;
+                *last_slot = slot_id;
+            }
+        }
+
+        double cap = (double)((accent_frames > 0 && accent_frames <= frames) ? accent_frames : frames);
+        double fade_len = 0.150 * src_sr;
+        int any_active = 0;
+
+        for (int v = 0; v < PS_CUSTOM_VOICES; v++) {
+            if (!c->voices[v].active) {
+                continue;
+            }
+            if (c->voices[v].pos >= cap) {
+                c->voices[v].active = 0;
+                continue;
+            }
+            any_active = 1;
+            float vl = 0.0f, vr = 0.0f;
+            ps_read_src_interp(sl, sr_buf, frames, c->voices[v].pos, &vl, &vr);
+            float env = c->voices[v].vel;
+            double rem = cap - c->voices[v].pos;
+            if (fade_len > 1.0 && rem < fade_len) {
+                env *= (float)(rem / fade_len);
+            }
+            sig_l += vl * env;
+            sig_r += vr * env;
+            c->voices[v].pos += inc;
+        }
+
+        if (c->was_playing && !any_active && c->rep_left == 0) {
+            c->was_playing = 0;
+            c->trig_timer = 0.0;
+            c->next_trig_sec = accent_next_wait((double)base_wait_f, randomize, rng);
+            c->accent_done++;
         }
     }
 
-    double cap = (double)((accent_frames > 0 && accent_frames <= frames) ? accent_frames : frames);
-    double fade_len = 0.150 * src_sr;
-    float sum_l = 0.0f, sum_r = 0.0f;
-
-    for (int v = 0; v < PS_CUSTOM_VOICES; v++) {
-        if (!c->voices[v].active) {
-            continue;
+    if (wide) {
+        float lp_c = (float)(PS_TWO_PI * 130.0 / sr);
+        if (lp_c > 0.25f) {
+            lp_c = 0.25f;
         }
-        if (c->voices[v].pos >= cap) {
-            c->voices[v].active = 0;
-            continue;
-        }
-        float vl = 0.0f, vr = 0.0f;
-        ps_read_src_interp(sl, sr_buf, frames, c->voices[v].pos, &vl, &vr);
-        float env = c->voices[v].vel;
-        double rem = cap - c->voices[v].pos;
-        if (fade_len > 1.0 && rem < fade_len) {
-            env *= (float)(rem / fade_len);
-        }
-        sum_l += vl * env;
-        sum_r += vr * env;
-        c->voices[v].pos += inc;
+        c->wide_lp_l = ps_flush_denormal(c->wide_lp_l + lp_c * (sig_l - c->wide_lp_l));
+        c->wide_lp2_l = ps_flush_denormal(c->wide_lp2_l + lp_c * (c->wide_lp_l - c->wide_lp2_l));
+        c->wide_lp_r = ps_flush_denormal(c->wide_lp_r + lp_c * (sig_r - c->wide_lp_r));
+        c->wide_lp2_r = ps_flush_denormal(c->wide_lp2_r + lp_c * (c->wide_lp_r - c->wide_lp2_r));
+        float lo_m = 0.5f * (c->wide_lp2_l + c->wide_lp2_r);
+        float hi_l = sig_l - c->wide_lp2_l;
+        float hi_r = sig_r - c->wide_lp2_r;
+        float mid = 0.5f * (hi_l + hi_r) * 0.85f;
+        float side = 0.5f * (hi_l - hi_r) * 1.85f;
+        *out_l = lo_m + mid + side;
+        *out_r = lo_m + mid - side;
+    } else {
+        c->wide_lp_l = 0.0f;
+        c->wide_lp_r = 0.0f;
+        c->wide_lp2_l = 0.0f;
+        c->wide_lp2_r = 0.0f;
+        *out_l = sig_l;
+        *out_r = sig_r;
     }
-
-    *out_l = sum_l;
-    *out_r = sum_r;
 }

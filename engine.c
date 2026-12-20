@@ -6,6 +6,7 @@
 
 #include "internal.h"
 #include <math.h>
+#include <rubberband/rubberband-c.h>
 #include <sndfile.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +41,34 @@ const char *ps_note_name(int pc) {
         return "--";
     }
     return NAMES[pc];
+}
+
+double ps_calc_loop_rest_sec(double swap_int_sec, double clip_dur_sec, float crest) {
+    if (swap_int_sec < 10.0) {
+        return 0.0;
+    }
+    double rest;
+    if (crest >= 3.5f) {
+        rest = clip_dur_sec * 1.5;
+        if (rest < 6.0) {
+            rest = 6.0;
+        }
+        if (rest > 14.0) {
+            rest = 14.0;
+        }
+    } else {
+        rest = clip_dur_sec * 0.75;
+        if (rest < 2.0) {
+            rest = 2.0;
+        }
+        if (rest > 6.0) {
+            rest = 6.0;
+        }
+    }
+    if (rest > swap_int_sec * 0.45) {
+        rest = swap_int_sec * 0.45;
+    }
+    return rest;
 }
 
 /** @brief Direct Form II Transposed 2nd-order biquad state for K-weighting. */
@@ -86,16 +115,19 @@ static void kweight_init(PsBiquad *shelf, PsBiquad *hpf, double sr) {
     hpf->z2 = 0.0;
 }
 
-/** @brief Loads and normalizes an audio file to ~-18 LUFS (gated K-weighted, 0.92 peak cap) into planar stereo float buffers. */
-static int load_stereo_normalized(const char *path, float **out_l, float **out_r, uint64_t *out_frames, double *out_sr) {
+/** @brief Loads and normalizes an audio file to ~-18 LUFS (gated K-weighted, 0.78 peak cap) into planar stereo float buffers. */
+int ps_load_stereo_normalized(const char *path, float **out_l, float **out_r, uint64_t *out_frames, double *out_sr) {
     SF_INFO sfinfo;
     memset(&sfinfo, 0, sizeof(sfinfo));
     SNDFILE *sf = sf_open(path, SFM_READ, &sfinfo);
     if (!sf) {
+        fprintf(stderr, "[QScapes] Audio open failed (%s): %s\n", path, sf_strerror(NULL));
         return -1;
     }
 
     if (sfinfo.frames < 64 || sfinfo.channels < 1 || sfinfo.channels > 32 || sfinfo.samplerate < 8000) {
+        fprintf(stderr, "[QScapes] Unsupported audio format (%s): frames=%lld ch=%d sr=%d\n", path, (long long)sfinfo.frames, sfinfo.channels,
+                sfinfo.samplerate);
         sf_close(sf);
         return -1;
     }
@@ -105,6 +137,7 @@ static int load_stereo_normalized(const char *path, float **out_l, float **out_r
     double sr = (double)sfinfo.samplerate;
     uint64_t max_frames = (uint64_t)sfinfo.samplerate * 3600u;
     if (frames > max_frames || frames > (uint64_t)(SIZE_MAX / ((size_t)ch * sizeof(float)))) {
+        fprintf(stderr, "[QScapes] Audio file exceeds 1-hour safety limit (%s): frames=%llu\n", path, (unsigned long long)frames);
         sf_close(sf);
         return -1;
     }
@@ -112,6 +145,7 @@ static int load_stereo_normalized(const char *path, float **out_l, float **out_r
     float *new_l = (float *)malloc((size_t)frames * sizeof(float));
     float *new_r = (float *)malloc((size_t)frames * sizeof(float));
     if (!interleaved || !new_l || !new_r) {
+        fprintf(stderr, "[QScapes] Out of memory loading audio (%s): frames=%llu ch=%d\n", path, (unsigned long long)frames, ch);
         free(interleaved);
         free(new_l);
         free(new_r);
@@ -120,13 +154,15 @@ static int load_stereo_normalized(const char *path, float **out_l, float **out_r
     }
 
     sf_count_t got = sf_readf_float(sf, interleaved, sfinfo.frames);
-    sf_close(sf);
     if (got < 64) {
+        fprintf(stderr, "[QScapes] Audio decode failed/too short (%s): got=%lld (%s)\n", path, (long long)got, sf_strerror(sf));
+        sf_close(sf);
         free(interleaved);
         free(new_l);
         free(new_r);
         return -1;
     }
+    sf_close(sf);
 
     PsBiquad sh_l, hp_l, sh_r, hp_r;
     kweight_init(&sh_l, &hp_l, sr);
@@ -193,8 +229,8 @@ static int load_stereo_normalized(const char *path, float **out_l, float **out_r
     if (meas_z > 1e-10 && peak > 1e-5f) {
         double target_z = pow(10.0, (-18.0 + 0.691) / 10.0);
         float norm_g = ps_clampf((float)sqrt(target_z / meas_z), 0.15f, 12.0f);
-        if (peak * norm_g > 0.92f) {
-            norm_g = 0.92f / peak;
+        if (peak * norm_g > 0.78f) {
+            norm_g = 0.78f / peak;
         }
         for (sf_count_t i = 0; i < got; i++) {
             new_l[i] *= norm_g;
@@ -224,6 +260,16 @@ static void format_loaded_info(const char *path, uint64_t frames, double sr, int
     }
 }
 
+/** @brief Dedicated background worker thread running off-RT RubberBand pitch-shifts for Layer D1/D2. */
+static void *ps_pitch_worker_fn(void *arg) {
+    PsEngine *eng = (PsEngine *)arg;
+    while (!atomic_load_explicit(&eng->stop_worker, memory_order_acquire)) {
+        ps_engine_sync_custom_pitch(eng);
+        usleep(10000);
+    }
+    return NULL;
+}
+
 PsEngine *ps_engine_create(double sample_rate) {
     PsEngine *eng = (PsEngine *)calloc(1, sizeof(PsEngine));
     if (!eng) {
@@ -236,9 +282,10 @@ PsEngine *ps_engine_create(double sample_rate) {
         return NULL;
     }
 
-    eng->sample_rate = (sample_rate > 0.0) ? sample_rate : 48000.0;
-    ps_fx_configure_lengths(eng->fx, eng->sample_rate);
-    eng->fx->dly_smooth_samples = (float)(0.480 * eng->sample_rate);
+    double sr = (sample_rate > 0.0) ? sample_rate : 48000.0;
+    atomic_store_explicit(&eng->sample_rate, (int)llround(sr), memory_order_relaxed);
+    ps_fx_configure_lengths(eng->fx, sr);
+    eng->fx->dly_smooth_samples = (float)(0.480 * sr);
     pthread_mutex_init(&eng->fftw_plan_lock, NULL);
     pthread_mutex_init(&eng->custom_io_lock, NULL);
     for (int l = 0; l < PS_LAYER_COUNT; l++) {
@@ -259,14 +306,16 @@ PsEngine *ps_engine_create(double sample_rate) {
     atomic_store_explicit(&p->tone_lfo, 0.30f, memory_order_relaxed);
     atomic_store_explicit(&p->swell_b, 0.85f, memory_order_relaxed);
     atomic_store_explicit(&p->drift_hold_sec, 24.0f, memory_order_relaxed);
-    atomic_store_explicit(&p->volume, 0.80f, memory_order_relaxed);
+    atomic_store_explicit(&p->mood_follow, 0.35f, memory_order_relaxed);
+    atomic_store_explicit(&p->volume, 1.0f, memory_order_relaxed);
 
-    atomic_store_explicit(&p->fx_target, 1, memory_order_relaxed); /* Layer B only */
+    atomic_store_explicit(&p->fx_target, 1, memory_order_relaxed);
     atomic_store_explicit(&p->rev_mix, 0.48f, memory_order_relaxed);
     atomic_store_explicit(&p->rev_decay, 0.82f, memory_order_relaxed);
     atomic_store_explicit(&p->dly_mix, 0.36f, memory_order_relaxed);
     atomic_store_explicit(&p->dly_time_ms, 480.0f, memory_order_relaxed);
     atomic_store_explicit(&p->dly_fb, 0.55f, memory_order_relaxed);
+    atomic_store_explicit(&p->space_tone, 0.60f, memory_order_relaxed);
 
     atomic_store_explicit(&p->rain_on, 0, memory_order_relaxed);
     atomic_store_explicit(&p->rain_level, 0.35f, memory_order_relaxed);
@@ -294,6 +343,7 @@ PsEngine *ps_engine_create(double sample_rate) {
         atomic_store_explicit(&p->custom[s].loop, 0, memory_order_relaxed);
         atomic_store_explicit(&p->custom[s].key_lock, 1, memory_order_relaxed);
         atomic_store_explicit(&p->custom[s].fx, 1, memory_order_relaxed);
+        atomic_store_explicit(&p->custom[s].wide, 0, memory_order_relaxed);
         atomic_store_explicit(&p->custom[s].on_drift, 0, memory_order_relaxed);
         atomic_store_explicit(&p->custom[s].repeats, 1, memory_order_relaxed);
         atomic_store_explicit(&p->custom[s].spacing, 22.0f, memory_order_relaxed);
@@ -305,16 +355,23 @@ PsEngine *ps_engine_create(double sample_rate) {
         atomic_store_explicit(&p->custom[s].ui_swap_gain, 1.0f, memory_order_relaxed);
         atomic_store_explicit(&p->custom[s].ui_elapsed, 0.0f, memory_order_relaxed);
         atomic_store_explicit(&p->custom[s].ui_next, 22.0f, memory_order_relaxed);
+        atomic_store_explicit(&p->custom[s].ui_loop_wraps, 0u, memory_order_relaxed);
+        atomic_store_explicit(&p->custom[s].ui_accent_done, 0u, memory_order_relaxed);
+        atomic_store_explicit(&p->custom[s].ui_crest, 1.0f, memory_order_relaxed);
     }
 
     atomic_store_explicit(&p->drift_change_seq, 0u, memory_order_relaxed);
+    atomic_store_explicit(&p->drift_mid_seq, 0u, memory_order_relaxed);
     atomic_store_explicit(&p->stop_reset_seq, 0u, memory_order_relaxed);
+    atomic_store_explicit(&p->solo_target, 0, memory_order_relaxed);
     atomic_store_explicit(&p->ui_peak_l, 0.0f, memory_order_relaxed);
     atomic_store_explicit(&p->ui_peak_r, 0.0f, memory_order_relaxed);
+    atomic_store_explicit(&p->ui_rms_l, 0.0f, memory_order_relaxed);
+    atomic_store_explicit(&p->ui_rms_r, 0.0f, memory_order_relaxed);
+    atomic_store_explicit(&p->ui_mood, 0.5f, memory_order_relaxed);
+    atomic_store_explicit(&p->ui_beat_pulse, 0.0f, memory_order_relaxed);
 
     /* Layer A (Base / Bed) defaults */
-    atomic_store_explicit(&p->ui_peak_r, 0.0f, memory_order_relaxed);
-
     atomic_store_explicit(&p->layer[PS_LAYER_A].mute, 0, memory_order_relaxed);
     atomic_store_explicit(&p->layer[PS_LAYER_A].freeze, 0, memory_order_relaxed);
     atomic_store_explicit(&p->layer[PS_LAYER_A].ping_pong, 1, memory_order_relaxed);
@@ -339,8 +396,6 @@ PsEngine *ps_engine_create(double sample_rate) {
     atomic_store_explicit(&p->layer[PS_LAYER_A].ui_loaded, 0, memory_order_relaxed);
 
     /* Layer B (Atmosphere / Top) defaults */
-    atomic_store_explicit(&p->layer[PS_LAYER_A].ui_loaded, 0, memory_order_relaxed);
-
     atomic_store_explicit(&p->layer[PS_LAYER_B].mute, 0, memory_order_relaxed);
     atomic_store_explicit(&p->layer[PS_LAYER_B].freeze, 0, memory_order_relaxed);
     atomic_store_explicit(&p->layer[PS_LAYER_B].ping_pong, 1, memory_order_relaxed);
@@ -364,13 +419,14 @@ PsEngine *ps_engine_create(double sample_rate) {
     atomic_store_explicit(&p->layer[PS_LAYER_B].ui_detected_pc, -1, memory_order_relaxed);
     atomic_store_explicit(&p->layer[PS_LAYER_B].ui_loaded, 0, memory_order_relaxed);
 
-    eng->smooth_vol = 0.80f;
+    eng->smooth_vol = 1.0f;
     eng->smooth_gain_a = 1.0f;
     eng->smooth_gain_b = 1.0f;
     eng->swap_fade[PS_LAYER_A] = 1.0f;
     eng->swap_fade[PS_LAYER_B] = 1.0f;
     eng->mute_fade[PS_LAYER_A] = 1.0f;
     eng->mute_fade[PS_LAYER_B] = 1.0f;
+    eng->mel_solo_fade = 1.0f;
     eng->breathe_phase_a = 0.0;
     eng->breathe_phase_b = 0.35;
     eng->swell_period_sec = 9.0;
@@ -385,15 +441,49 @@ PsEngine *ps_engine_create(double sample_rate) {
     }
     for (int s = 0; s < PS_CUSTOM_SLOTS; s++) {
         eng->custom_swap_fade[s] = 1.0f;
+        eng->custom_pitch_fade[s] = 1.0f;
         eng->custom_mute_fade[s] = 1.0f;
-        eng->custom[s].next_trig_sec = (s == 1) ? 7.5 : 4.5;
+        eng->custom[s].next_trig_sec = (s == 1) ? 12.0 : 6.0;
         atomic_store_explicit(&eng->custom_state[s], PS_CUST_IDLE, memory_order_relaxed);
         atomic_store_explicit(&eng->custom_rt_busy[s], 0, memory_order_relaxed);
+        atomic_store_explicit(&eng->custom_pitch_mute[s], 0, memory_order_relaxed);
+        atomic_store_explicit(&eng->custom_pitch_gain[s], 1.0f, memory_order_relaxed);
+        atomic_store_explicit(&eng->custom_accent_busy[s], 0, memory_order_relaxed);
+        atomic_store_explicit(&eng->custom_duration_sec[s], 0.0f, memory_order_relaxed);
     }
     atomic_store_explicit(&eng->rec_state, PS_REC_IDLE, memory_order_relaxed);
     atomic_store_explicit(&eng->rec_rt_busy, 0, memory_order_relaxed);
 
+    RubberBandOptions rb_opts = RubberBandOptionProcessOffline | RubberBandOptionPitchHighQuality | RubberBandOptionTransientsCrisp |
+                                RubberBandOptionFormantPreserved;
+    RubberBandState rb_ka = rubberband_new((unsigned int)llround(sr), 2u, rb_opts, 1.0, 1.0);
+    if (rb_ka) {
+        static const float ZERO_BLK[2048] = {0.0f};
+        const float *zptrs[2] = {ZERO_BLK, ZERO_BLK};
+        rubberband_set_max_process_size(rb_ka, 2048u);
+        rubberband_study(rb_ka, zptrs, 2048u, 0);
+        eng->rb_keepalive = rb_ka;
+    }
+
     if (pthread_create(&eng->worker, NULL, ps_worker_thread_fn, eng) != 0) {
+        if (eng->rb_keepalive) {
+            rubberband_delete((RubberBandState)eng->rb_keepalive);
+        }
+        for (int l = 0; l < PS_LAYER_COUNT; l++) {
+            pthread_mutex_destroy(&eng->src[l].src_lock);
+        }
+        pthread_mutex_destroy(&eng->custom_io_lock);
+        pthread_mutex_destroy(&eng->fftw_plan_lock);
+        free(eng->fx);
+        free(eng);
+        return NULL;
+    }
+    if (pthread_create(&eng->pitch_worker, NULL, ps_pitch_worker_fn, eng) != 0) {
+        atomic_store_explicit(&eng->stop_worker, 1, memory_order_release);
+        pthread_join(eng->worker, NULL);
+        if (eng->rb_keepalive) {
+            rubberband_delete((RubberBandState)eng->rb_keepalive);
+        }
         for (int l = 0; l < PS_LAYER_COUNT; l++) {
             pthread_mutex_destroy(&eng->src[l].src_lock);
         }
@@ -413,6 +503,11 @@ void ps_engine_destroy(PsEngine *eng) {
     ps_engine_rec_stop(eng);
     atomic_store_explicit(&eng->stop_worker, 1, memory_order_release);
     pthread_join(eng->worker, NULL);
+    pthread_join(eng->pitch_worker, NULL);
+    if (eng->rb_keepalive) {
+        rubberband_delete((RubberBandState)eng->rb_keepalive);
+        eng->rb_keepalive = NULL;
+    }
     for (int l = 0; l < PS_LAYER_COUNT; l++) {
         pthread_mutex_destroy(&eng->src[l].src_lock);
         free(eng->src[l].src_l);
@@ -421,8 +516,10 @@ void ps_engine_destroy(PsEngine *eng) {
     pthread_mutex_destroy(&eng->custom_io_lock);
     pthread_mutex_destroy(&eng->fftw_plan_lock);
     for (int s = 0; s < PS_CUSTOM_SLOTS; s++) {
-        free(eng->custom_l[s]);
-        free(eng->custom_r[s]);
+        free(eng->custom_orig_l[s]);
+        free(eng->custom_orig_r[s]);
+        free(eng->custom_shift_l[s]);
+        free(eng->custom_shift_r[s]);
     }
     free(eng->fx);
     free(eng);
@@ -439,8 +536,14 @@ void ps_engine_stop_reset(PsEngine *eng) {
     atomic_store_explicit(&eng->params.playing, 0, memory_order_release);
     atomic_store_explicit(&eng->params.layer[PS_LAYER_A].swap_mute, 0, memory_order_relaxed);
     atomic_store_explicit(&eng->params.layer[PS_LAYER_B].swap_mute, 0, memory_order_relaxed);
+    for (int l = 0; l < PS_LAYER_COUNT; l++) {
+        float t_lo = atomic_load_explicit(&eng->params.layer[l].trim_start, memory_order_relaxed);
+        atomic_store_explicit(&eng->params.layer[l].seek_req, -1.0f, memory_order_relaxed);
+        atomic_store_explicit(&eng->params.layer[l].ui_pos_norm, t_lo, memory_order_relaxed);
+    }
     for (int s = 0; s < PS_CUSTOM_SLOTS; s++) {
         atomic_store_explicit(&eng->params.custom[s].swap_mute, 0, memory_order_relaxed);
+        atomic_store_explicit(&eng->custom_pitch_mute[s], 0, memory_order_relaxed);
     }
     atomic_store_explicit(&eng->swap_wait[PS_LAYER_A], 0, memory_order_release);
     atomic_store_explicit(&eng->swap_wait[PS_LAYER_B], 0, memory_order_release);
@@ -455,7 +558,7 @@ int ps_engine_load_file(PsEngine *eng, int layer_idx, const char *path, char *ou
     float *new_l = NULL, *new_r = NULL;
     uint64_t frames = 0;
     double src_sr = 0.0;
-    if (load_stereo_normalized(path, &new_l, &new_r, &frames, &src_sr) != 0) {
+    if (ps_load_stereo_normalized(path, &new_l, &new_r, &frames, &src_sr) != 0) {
         return -1;
     }
 
@@ -489,7 +592,8 @@ int ps_engine_load_builtin(PsEngine *eng, int layer_idx, char *out_info, size_t 
         return -1;
     }
 
-    double sr = (eng->sample_rate > 0.0) ? eng->sample_rate : 48000.0;
+    int sr_i = atomic_load_explicit(&eng->sample_rate, memory_order_relaxed);
+    double sr = (sr_i > 0) ? (double)sr_i : 48000.0;
     uint64_t frames = (uint64_t)llround(6.0 * sr);
     float *new_l = (float *)calloc((size_t)frames, sizeof(float));
     float *new_r = (float *)calloc((size_t)frames, sizeof(float));
@@ -504,7 +608,7 @@ int ps_engine_load_builtin(PsEngine *eng, int layer_idx, char *out_info, size_t 
     PsMelVoiceCfg cfg[PS_MEL_VOICE_COUNT];
     memset(cfg, 0, sizeof(cfg));
     int voice = (layer_idx == PS_LAYER_A) ? PS_MEL_VOICE_BELL : PS_MEL_VOICE_SPARKLE;
-    cfg[voice].enabled = 1;
+    cfg[voice].enabled = (layer_idx == PS_LAYER_A) ? 2 : 1;
     cfg[voice].fx = 0;
     cfg[voice].repeats = 1;
     cfg[voice].level = 1.0f;
@@ -514,11 +618,10 @@ int ps_engine_load_builtin(PsEngine *eng, int layer_idx, char *out_info, size_t 
     int last_slot = 0;
     uint32_t rng = (layer_idx == PS_LAYER_A) ? 0x2468ACE1u : 0x13579BDFu;
     float peak = 0.0f;
-
     for (uint64_t i = 0; i < frames; i++) {
         cfg[voice].manual_trig = (i == 0) ? 1 : 0;
-        float dl = 0.0f, dr = 0.0f, fl = 0.0f, fr = 0.0f;
-        ps_melodic_process_sample(&mel, cfg, 9, PS_SCALE_MINOR, 0, 0, 0, &guard_sec, &last_slot, &rng, sr, &dl, &dr, &fl, &fr);
+        float dl = 0.0f, dr = 0.0f, rl = 0.0f, rr = 0.0f, fl = 0.0f, fr = 0.0f;
+        ps_melodic_process_sample(&mel, cfg, 9, PS_SCALE_MINOR, 0, 0, 0, 0, &guard_sec, &last_slot, &rng, sr, &dl, &dr, &rl, &rr, &fl, &fr);
         new_l[i] = dl;
         new_r[i] = dr;
         float al = fabsf(dl);
@@ -597,8 +700,189 @@ double ps_engine_layer_duration(PsEngine *eng, int layer_idx) {
     return dur;
 }
 
-/** @brief Loads an unstretched custom audio file into slot 0/1 with export-safe lock and bounded RT drain. */
-int ps_engine_load_custom(PsEngine *eng, int slot, const char *path, char *out_info, size_t info_sz) {
+/** @brief Renders a time-preserving pitch-shifted stereo copy via RubberBand (off-RT only; serialized against FFTW3 planner). */
+int ps_rubberband_pitch_stereo(PsEngine *eng, const float *src_l, const float *src_r, uint64_t frames, double sr, int shift_semi, float **out_l,
+                               float **out_r) {
+    if (!eng || !src_l || !src_r || frames < 64 || sr < 8000.0 || shift_semi == 0) {
+        return -1;
+    }
+    float *dl = (float *)calloc((size_t)frames, sizeof(float));
+    float *dr = (float *)calloc((size_t)frames, sizeof(float));
+    if (!dl || !dr) {
+        free(dl);
+        free(dr);
+        return -1;
+    }
+
+    double pitch_scale = pow(2.0, (double)shift_semi / 12.0);
+    RubberBandOptions opts = RubberBandOptionProcessOffline | RubberBandOptionPitchHighQuality | RubberBandOptionTransientsCrisp |
+                             RubberBandOptionFormantPreserved;
+
+    pthread_mutex_lock(&eng->fftw_plan_lock);
+    RubberBandState rb = rubberband_new((unsigned int)llround(sr), 2u, opts, 1.0, pitch_scale);
+    if (!rb) {
+        pthread_mutex_unlock(&eng->fftw_plan_lock);
+        free(dl);
+        free(dr);
+        return -1;
+    }
+    rubberband_set_expected_input_duration(rb, (unsigned int)frames);
+
+    const uint64_t chunk = 2048u;
+    rubberband_set_max_process_size(rb, (unsigned int)chunk);
+    for (uint64_t off = 0; off < frames; off += chunk) {
+        uint64_t n = ((frames - off) < chunk) ? (frames - off) : chunk;
+        int final = (off + n >= frames) ? 1 : 0;
+        const float *in_ptrs[2] = {src_l + off, src_r + off};
+        rubberband_study(rb, in_ptrs, (unsigned int)n, final);
+    }
+
+    uint64_t written = 0;
+    for (uint64_t off = 0; off < frames; off += chunk) {
+        uint64_t n = ((frames - off) < chunk) ? (frames - off) : chunk;
+        int final = (off + n >= frames) ? 1 : 0;
+        const float *in_ptrs[2] = {src_l + off, src_r + off};
+        rubberband_process(rb, in_ptrs, (unsigned int)n, final);
+
+        int avail;
+        while ((avail = rubberband_available(rb)) > 0 && written < frames) {
+            uint64_t take = ((uint64_t)avail > (frames - written)) ? (frames - written) : (uint64_t)avail;
+            float *out_ptrs[2] = {dl + written, dr + written};
+            unsigned int got = rubberband_retrieve(rb, out_ptrs, (unsigned int)take);
+            if (got == 0u) {
+                break;
+            }
+            written += (uint64_t)got;
+        }
+    }
+
+    rubberband_delete(rb);
+    pthread_mutex_unlock(&eng->fftw_plan_lock);
+
+    *out_l = dl;
+    *out_r = dr;
+    return 0;
+}
+
+/** @brief Off-RT helper updating Layer D1/D2 RubberBand pitch-shifted buffers when Target Key or Key Lock changes,
+ *         with 0.35 s cosine fade-out/in on active loops and tail-safe deferral on ringing One-Shots. */
+void ps_engine_sync_custom_pitch(PsEngine *eng) {
+    if (!eng) {
+        return;
+    }
+    PsParams *p = &eng->params;
+
+    for (int s = 0; s < PS_CUSTOM_SLOTS; s++) {
+        int target_key = atomic_load_explicit(&p->target_key, memory_order_relaxed) % 12;
+        if (target_key < 0) {
+            target_key += 12;
+        }
+        if (!atomic_load_explicit(&p->custom[s].loaded, memory_order_acquire)) {
+            continue;
+        }
+        int klock = atomic_load_explicit(&p->custom[s].key_lock, memory_order_relaxed) ? 1 : 0;
+        int det_pc = atomic_load_explicit(&p->custom[s].detected_pc, memory_order_relaxed);
+        int want_shift = (klock && det_pc >= 0) ? ps_shortest_key_shift(det_pc, target_key) : 0;
+        if (want_shift == atomic_load_explicit(&eng->custom_shift_semi[s], memory_order_relaxed)) {
+            continue;
+        }
+
+        int playing = atomic_load_explicit(&p->playing, memory_order_acquire) ? 1 : 0;
+        int is_loop = atomic_load_explicit(&p->custom[s].loop, memory_order_relaxed) ? 1 : 0;
+        if (playing && !is_loop && atomic_load_explicit(&eng->custom_accent_busy[s], memory_order_relaxed)) {
+            continue;
+        }
+
+        pthread_mutex_lock(&eng->custom_io_lock);
+        if (!atomic_load_explicit(&p->custom[s].loaded, memory_order_acquire) || !eng->custom_orig_l[s] || !eng->custom_orig_r[s] ||
+            eng->custom_frames[s] < 64) {
+            pthread_mutex_unlock(&eng->custom_io_lock);
+            continue;
+        }
+
+        target_key = atomic_load_explicit(&p->target_key, memory_order_relaxed) % 12;
+        if (target_key < 0) {
+            target_key += 12;
+        }
+        klock = atomic_load_explicit(&p->custom[s].key_lock, memory_order_relaxed) ? 1 : 0;
+        det_pc = atomic_load_explicit(&p->custom[s].detected_pc, memory_order_relaxed);
+        want_shift = (klock && det_pc >= 0) ? ps_shortest_key_shift(det_pc, target_key) : 0;
+        if (want_shift == atomic_load_explicit(&eng->custom_shift_semi[s], memory_order_relaxed)) {
+            pthread_mutex_unlock(&eng->custom_io_lock);
+            continue;
+        }
+
+        playing = atomic_load_explicit(&p->playing, memory_order_acquire) ? 1 : 0;
+        is_loop = atomic_load_explicit(&p->custom[s].loop, memory_order_relaxed) ? 1 : 0;
+        int is_mute = atomic_load_explicit(&p->custom[s].mute, memory_order_relaxed) ? 1 : 0;
+        if (playing && !is_loop && atomic_load_explicit(&eng->custom_accent_busy[s], memory_order_relaxed)) {
+            pthread_mutex_unlock(&eng->custom_io_lock);
+            continue;
+        }
+
+        int do_fade = (playing && is_loop && !is_mute) ? 1 : 0;
+        if (do_fade) {
+            atomic_store_explicit(&eng->custom_pitch_mute[s], 1, memory_order_release);
+        }
+
+        float *new_sl = NULL, *new_sr = NULL;
+        int shift_ok = 0;
+        if (want_shift != 0) {
+            shift_ok = (ps_rubberband_pitch_stereo(eng, eng->custom_orig_l[s], eng->custom_orig_r[s], eng->custom_frames[s], eng->custom_sr[s], want_shift,
+                                                   &new_sl, &new_sr) == 0);
+            if (!shift_ok) {
+                fprintf(stderr, "[QScapes] RubberBand pitch shift failed on custom slot %d (shift=%+d st)\n", s, want_shift);
+            }
+        }
+
+        if (do_fade) {
+            int wt = 0;
+            while (atomic_load_explicit(&eng->custom_pitch_gain[s], memory_order_relaxed) > 0.002f &&
+                   atomic_load_explicit(&p->playing, memory_order_acquire) != 0 && atomic_load_explicit(&eng->stop_worker, memory_order_acquire) == 0 &&
+                   wt < 250) {
+                usleep(2000);
+                wt++;
+            }
+        }
+
+        atomic_store_explicit(&eng->custom_state[s], PS_CUST_DRAINING, memory_order_seq_cst);
+        int tries = 0;
+        while (atomic_load_explicit(&eng->custom_rt_busy[s], memory_order_seq_cst) != 0 && tries < 2000) {
+            usleep(500);
+            tries++;
+        }
+        if (atomic_load_explicit(&eng->custom_rt_busy[s], memory_order_seq_cst) == 0) {
+            free(eng->custom_shift_l[s]);
+            free(eng->custom_shift_r[s]);
+            if (want_shift != 0 && shift_ok) {
+                eng->custom_shift_l[s] = new_sl;
+                eng->custom_shift_r[s] = new_sr;
+                eng->custom_l[s] = new_sl;
+                eng->custom_r[s] = new_sr;
+                atomic_store_explicit(&eng->custom_shift_semi[s], want_shift, memory_order_relaxed);
+            } else {
+                eng->custom_shift_l[s] = NULL;
+                eng->custom_shift_r[s] = NULL;
+                eng->custom_l[s] = eng->custom_orig_l[s];
+                eng->custom_r[s] = eng->custom_orig_r[s];
+                atomic_store_explicit(&eng->custom_shift_semi[s], want_shift, memory_order_relaxed);
+                free(new_sl);
+                free(new_sr);
+            }
+        } else {
+            free(new_sl);
+            free(new_sr);
+        }
+        atomic_store_explicit(&eng->custom_state[s], PS_CUST_READY, memory_order_seq_cst);
+        if (do_fade) {
+            atomic_store_explicit(&eng->custom_pitch_mute[s], 0, memory_order_release);
+        }
+        pthread_mutex_unlock(&eng->custom_io_lock);
+    }
+}
+
+/** @brief Loads an unstretched custom audio file into slot 0/1 with Lead-aware pitch shift, export-safe lock, and bounded RT drain. */
+int ps_engine_load_custom(PsEngine *eng, int slot, const char *path, int lead_mode, char *out_info, size_t info_sz) {
     if (!eng || slot < 0 || slot >= PS_CUSTOM_SLOTS || !path || path[0] == '\0') {
         return -1;
     }
@@ -606,13 +890,32 @@ int ps_engine_load_custom(PsEngine *eng, int slot, const char *path, char *out_i
     float *new_l = NULL, *new_r = NULL;
     uint64_t frames = 0;
     double src_sr = 0.0;
-    if (load_stereo_normalized(path, &new_l, &new_r, &frames, &src_sr) != 0) {
+    if (ps_load_stereo_normalized(path, &new_l, &new_r, &frames, &src_sr) != 0) {
         return -1;
     }
 
     int det_pc = ps_detect_root_pitch(eng, new_l, new_r, frames, src_sr);
+    float crest = ps_calc_crest(new_l, new_r, frames);
+
     uint64_t max_acc = (uint64_t)(12.0 * src_sr);
     uint64_t acc_frames = (frames > max_acc) ? max_acc : frames;
+    double dur = (src_sr > 0.0) ? ((double)frames / src_sr) : 0.0;
+
+    int target_key = atomic_load_explicit(&eng->params.target_key, memory_order_relaxed) % 12;
+    if (target_key < 0) {
+        target_key += 12;
+    }
+    int klock;
+    if (lead_mode) {
+        klock = (det_pc >= 0 && dur < 3.0) ? 1 : 0;
+    } else {
+        klock = atomic_load_explicit(&eng->params.custom[slot].key_lock, memory_order_relaxed) ? 1 : 0;
+    }
+    int shift = (klock && det_pc >= 0) ? ps_shortest_key_shift(det_pc, target_key) : 0;
+    float *new_sl = NULL, *new_sr = NULL;
+    if (shift != 0 && ps_rubberband_pitch_stereo(eng, new_l, new_r, frames, src_sr, shift, &new_sl, &new_sr) != 0) {
+        shift = 0;
+    }
 
     pthread_mutex_lock(&eng->custom_io_lock);
     int prev_ready = (eng->custom_l[slot] != NULL && eng->custom_r[slot] != NULL);
@@ -623,23 +926,38 @@ int ps_engine_load_custom(PsEngine *eng, int slot, const char *path, char *out_i
         tries++;
     }
     if (atomic_load_explicit(&eng->custom_rt_busy[slot], memory_order_seq_cst) != 0) {
+        fprintf(stderr, "[QScapes] Timed out waiting for RT audio drain on custom slot %d load\n", slot);
         atomic_store_explicit(&eng->custom_state[slot], prev_ready ? PS_CUST_READY : PS_CUST_IDLE, memory_order_seq_cst);
         pthread_mutex_unlock(&eng->custom_io_lock);
         free(new_l);
         free(new_r);
+        free(new_sl);
+        free(new_sr);
         return -1;
     }
 
-    free(eng->custom_l[slot]);
-    free(eng->custom_r[slot]);
-    eng->custom_l[slot] = new_l;
-    eng->custom_r[slot] = new_r;
+    free(eng->custom_orig_l[slot]);
+    free(eng->custom_orig_r[slot]);
+    free(eng->custom_shift_l[slot]);
+    free(eng->custom_shift_r[slot]);
+    eng->custom_orig_l[slot] = new_l;
+    eng->custom_orig_r[slot] = new_r;
+    eng->custom_shift_l[slot] = new_sl;
+    eng->custom_shift_r[slot] = new_sr;
+    eng->custom_l[slot] = (shift != 0 && new_sl) ? new_sl : new_l;
+    eng->custom_r[slot] = (shift != 0 && new_sr) ? new_sr : new_r;
     eng->custom_frames[slot] = frames;
     eng->custom_accent_frames[slot] = acc_frames;
     eng->custom_sr[slot] = src_sr;
     eng->custom_gen[slot]++;
 
+    atomic_store_explicit(&eng->custom_duration_sec[slot], (float)dur, memory_order_relaxed);
+    atomic_store_explicit(&eng->custom_shift_semi[slot], shift, memory_order_relaxed);
+    if (lead_mode) {
+        atomic_store_explicit(&eng->params.custom[slot].key_lock, klock, memory_order_relaxed);
+    }
     atomic_store_explicit(&eng->params.custom[slot].detected_pc, det_pc, memory_order_relaxed);
+    atomic_store_explicit(&eng->params.custom[slot].ui_crest, crest, memory_order_relaxed);
     atomic_store_explicit(&eng->params.custom[slot].loaded, 1, memory_order_release);
     atomic_store_explicit(&eng->custom_state[slot], PS_CUST_READY, memory_order_seq_cst);
     pthread_mutex_unlock(&eng->custom_io_lock);
@@ -655,6 +973,8 @@ void ps_engine_clear_custom(PsEngine *eng, int slot) {
     pthread_mutex_lock(&eng->custom_io_lock);
     atomic_store_explicit(&eng->params.custom[slot].loaded, 0, memory_order_release);
     atomic_store_explicit(&eng->params.custom[slot].detected_pc, -1, memory_order_relaxed);
+    atomic_store_explicit(&eng->params.custom[slot].ui_crest, 1.0f, memory_order_relaxed);
+    atomic_store_explicit(&eng->custom_shift_semi[slot], 0, memory_order_relaxed);
 
     atomic_store_explicit(&eng->custom_state[slot], PS_CUST_DRAINING, memory_order_seq_cst);
     int tries = 0;
@@ -667,15 +987,30 @@ void ps_engine_clear_custom(PsEngine *eng, int slot) {
         return;
     }
 
-    free(eng->custom_l[slot]);
-    free(eng->custom_r[slot]);
+    free(eng->custom_orig_l[slot]);
+    free(eng->custom_orig_r[slot]);
+    free(eng->custom_shift_l[slot]);
+    free(eng->custom_shift_r[slot]);
+    eng->custom_orig_l[slot] = NULL;
+    eng->custom_orig_r[slot] = NULL;
+    eng->custom_shift_l[slot] = NULL;
+    eng->custom_shift_r[slot] = NULL;
     eng->custom_l[slot] = NULL;
     eng->custom_r[slot] = NULL;
     eng->custom_frames[slot] = 0;
     eng->custom_accent_frames[slot] = 0;
     eng->custom_gen[slot]++;
+    atomic_store_explicit(&eng->custom_duration_sec[slot], 0.0f, memory_order_relaxed);
     atomic_store_explicit(&eng->custom_state[slot], PS_CUST_IDLE, memory_order_seq_cst);
     pthread_mutex_unlock(&eng->custom_io_lock);
+}
+
+/** @brief Returns the loaded custom sample duration in seconds for slot 0/1, or 0.0 if empty (lock-free, UI-safe). */
+double ps_engine_custom_duration(PsEngine *eng, int slot) {
+    if (!eng || slot < 0 || slot >= PS_CUSTOM_SLOTS) {
+        return 0.0;
+    }
+    return (double)atomic_load_explicit(&eng->custom_duration_sec[slot], memory_order_relaxed);
 }
 
 void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nframes, double sample_rate) {
@@ -687,6 +1022,7 @@ void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nfram
     PsFXDSP *fx = eng->fx;
     if (fx && fabs(fx->last_sr - sample_rate) > 1.0) {
         ps_fx_configure_lengths(fx, sample_rate);
+        atomic_store_explicit(&eng->sample_rate, (int)llround(sample_rate), memory_order_relaxed);
     }
 
     int playing = atomic_load_explicit(&p->playing, memory_order_acquire);
@@ -697,14 +1033,22 @@ void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nfram
     if (cur_stop_seq != eng->rt_stop_seq) {
         eng->rt_stop_seq = cur_stop_seq;
         eng->rt_flush_pending = 1;
+        eng->breathe_phase_a = 0.0;
+        eng->breathe_phase_b = 0.35;
         eng->swell_phase = 0.0;
+        eng->swell_period_sec = 9.0;
         eng->drift_turn = 0;
+        eng->drift_turn_d = 0;
         eng->accent_guard_sec = 10.0;
         eng->last_accent_slot = 0;
+        eng->rt_rng = 0xA53C9E17u;
+        eng->beat_env_slow = 0.0f;
+        eng->beat_pulse = 0.0f;
 
         for (int v = 0; v < PS_MEL_VOICE_COUNT; v++) {
             eng->mel_audition[v] = 0;
             PsMelVoiceDSP *vd = &eng->melodic.v[v];
+            vd->last_enabled = 0;
             vd->trig_timer = 0.0;
             vd->next_trig_sec = 1.8;
             vd->last_spacing = 0.0f;
@@ -722,11 +1066,19 @@ void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nfram
             eng->cust_audition[s] = 0;
             eng->custom[s].loop_pos = 0.0;
             eng->custom[s].loop_fade = 0.0f;
+            eng->custom[s].loop_wraps = 0u;
+            eng->custom[s].wide_lp_l = 0.0f;
+            eng->custom[s].wide_lp_r = 0.0f;
+            eng->custom[s].wide_lp2_l = 0.0f;
+            eng->custom[s].wide_lp2_r = 0.0f;
             eng->custom[s].trig_timer = 0.0;
-            eng->custom[s].next_trig_sec = (s == 1) ? 7.5 : 4.5;
+            eng->custom[s].next_trig_sec = (s == 1) ? 12.0 : 6.0;
             eng->custom[s].last_spacing = 0.0f;
             eng->custom[s].rep_left = 0;
             eng->custom[s].rep_timer = 0.0;
+            eng->custom[s].was_playing = 0;
+            eng->custom[s].drift_pending = 0;
+            eng->custom[s].accent_done = 0u;
             for (int v = 0; v < PS_CUSTOM_VOICES; v++) {
                 eng->custom[s].voices[v].active = 0;
             }
@@ -736,25 +1088,31 @@ void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nfram
         eng->rt_flush_pending = 0;
     }
 
-    int rain_on = atomic_load_explicit(&p->rain_on, memory_order_relaxed);
+    int solo = atomic_load_explicit(&p->solo_target, memory_order_relaxed);
+    if (solo < 0 || solo > 4) {
+        solo = 0;
+    }
+
+    int rain_on = (solo != 0) ? 0 : atomic_load_explicit(&p->rain_on, memory_order_relaxed);
     rain_on = (rain_on < 0) ? 0 : ((rain_on > 2) ? 2 : rain_on);
     float rain_lvl = ps_clampf(atomic_load_explicit(&p->rain_level, memory_order_relaxed), 0.0f, 1.0f);
-    int waves_on = atomic_load_explicit(&p->waves_on, memory_order_relaxed);
+    int waves_on = (solo != 0) ? 0 : atomic_load_explicit(&p->waves_on, memory_order_relaxed);
     waves_on = (waves_on < 0) ? 0 : ((waves_on > 2) ? 2 : waves_on);
     float waves_lvl = ps_clampf(atomic_load_explicit(&p->waves_level, memory_order_relaxed), 0.0f, 1.0f);
-    int creek_on = atomic_load_explicit(&p->creek_on, memory_order_relaxed);
+    int creek_on = (solo != 0) ? 0 : atomic_load_explicit(&p->creek_on, memory_order_relaxed);
     creek_on = (creek_on < 0) ? 0 : ((creek_on > 2) ? 2 : creek_on);
     float creek_lvl = ps_clampf(atomic_load_explicit(&p->creek_level, memory_order_relaxed), 0.0f, 1.0f);
 
     PsMelVoiceCfg mel_cfg[PS_MEL_VOICE_COUNT];
     int mel_man_trig[PS_MEL_VOICE_COUNT];
-    int d1_tonal_wants[3] = {0, 0, 0};
+    int e_wants[PS_MEL_VOICE_COUNT] = {0, 0, 0, 0};
     int any_mel_on = 0;
     for (int v = 0; v < PS_MEL_VOICE_COUNT; v++) {
         PsMelVoiceParams *vp = &p->mel_voice[v];
         int en_v = atomic_load_explicit(&vp->enabled, memory_order_relaxed);
         mel_cfg[v].enabled = (en_v < 0) ? 0 : ((en_v > 3) ? 3 : en_v);
-        mel_cfg[v].fx = atomic_load_explicit(&vp->fx, memory_order_relaxed) ? 1 : 0;
+        int mfx = atomic_load_explicit(&vp->fx, memory_order_relaxed);
+        mel_cfg[v].fx = (mfx < 0) ? 0 : ((mfx > 2) ? 2 : mfx);
         mel_cfg[v].on_drift = atomic_load_explicit(&vp->on_drift, memory_order_relaxed) ? 1 : 0;
         mel_cfg[v].repeats = atomic_load_explicit(&vp->repeats, memory_order_relaxed);
         mel_cfg[v].manual_trig = 0;
@@ -764,12 +1122,11 @@ void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nfram
         mel_man_trig[v] = atomic_exchange_explicit(&vp->trig, 0, memory_order_relaxed) ? 1 : 0;
         if (mel_cfg[v].enabled) {
             any_mel_on = 1;
-            if (v < 3 && mel_cfg[v].on_drift) {
-                d1_tonal_wants[v] = 1;
+            if (mel_cfg[v].on_drift) {
+                e_wants[v] = 1;
             }
         }
     }
-    int d1_thunder_wants = (mel_cfg[PS_MEL_VOICE_THUNDER].enabled && mel_cfg[PS_MEL_VOICE_THUNDER].on_drift) ? 1 : 0;
     float d_dissolve = ps_clampf(atomic_load_explicit(&p->layer_d_dissolve, memory_order_relaxed), 0.0f, 1.0f);
     float d_tone_hz = ps_clampf(atomic_load_explicit(&p->layer_d_tone_hz, memory_order_relaxed), 400.0f, 14000.0f);
 
@@ -779,12 +1136,26 @@ void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nfram
     }
     int scale_mode = atomic_load_explicit(&p->scale_mode, memory_order_relaxed);
     int randomize = atomic_load_explicit(&p->randomize, memory_order_relaxed) ? 1 : 0;
-    int any_drift_on = (loaded_a && atomic_load_explicit(&p->layer[PS_LAYER_A].drift_on, memory_order_relaxed)) ||
-                       (loaded_b && atomic_load_explicit(&p->layer[PS_LAYER_B].drift_on, memory_order_relaxed));
+    int drift_a_on = (loaded_a && !atomic_load_explicit(&p->layer[PS_LAYER_A].mute, memory_order_relaxed) &&
+                      atomic_load_explicit(&p->layer[PS_LAYER_A].drift_on, memory_order_relaxed))
+                         ? 1
+                         : 0;
+    int drift_b_on = (loaded_b && !atomic_load_explicit(&p->layer[PS_LAYER_B].mute, memory_order_relaxed) &&
+                      atomic_load_explicit(&p->layer[PS_LAYER_B].drift_on, memory_order_relaxed))
+                         ? 1
+                         : 0;
+    int any_drift_on = (drift_a_on || drift_b_on) ? 1 : 0;
+    int active_drift_semi = 0;
+    if (drift_b_on) {
+        active_drift_semi = (int)llround((double)atomic_load_explicit(&p->layer[PS_LAYER_B].ui_drift_semi, memory_order_relaxed));
+    } else if (drift_a_on) {
+        active_drift_semi = (int)llround((double)atomic_load_explicit(&p->layer[PS_LAYER_A].ui_drift_semi, memory_order_relaxed));
+    }
 
-    int cust_loaded[PS_CUSTOM_SLOTS], cust_mute[PS_CUSTOM_SLOTS], cust_loop[PS_CUSTOM_SLOTS], cust_klock[PS_CUSTOM_SLOTS], cust_fx[PS_CUSTOM_SLOTS];
-    int cust_on_drift[PS_CUSTOM_SLOTS], cust_repeats[PS_CUSTOM_SLOTS], cust_swap_mute[PS_CUSTOM_SLOTS], cust_man_trig[PS_CUSTOM_SLOTS];
-    int cust_drift_only[PS_CUSTOM_SLOTS], d2_wants[PS_CUSTOM_SLOTS];
+    int cust_loaded[PS_CUSTOM_SLOTS], cust_mute[PS_CUSTOM_SLOTS], cust_loop[PS_CUSTOM_SLOTS], cust_fx[PS_CUSTOM_SLOTS];
+    int cust_wide[PS_CUSTOM_SLOTS], cust_od[PS_CUSTOM_SLOTS], cust_repeats[PS_CUSTOM_SLOTS], cust_swap_mute[PS_CUSTOM_SLOTS], cust_pitch_mute[PS_CUSTOM_SLOTS],
+        cust_man_trig[PS_CUSTOM_SLOTS];
+    int d_cust_wants[PS_CUSTOM_SLOTS] = {0, 0};
     float cust_spacing[PS_CUSTOM_SLOTS], cust_lvl[PS_CUSTOM_SLOTS];
     double cust_pitch_ratio[PS_CUSTOM_SLOTS];
     int any_cust_loaded = 0;
@@ -792,37 +1163,44 @@ void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nfram
     for (int s = 0; s < PS_CUSTOM_SLOTS; s++) {
         PsCustomParams *cp = &p->custom[s];
         cust_loaded[s] = atomic_load_explicit(&cp->loaded, memory_order_acquire) ? 1 : 0;
-        cust_mute[s] = atomic_load_explicit(&cp->mute, memory_order_relaxed) ? 1 : 0;
+        cust_mute[s] = (solo != 0) ? ((solo != (3 + s)) ? 1 : 0) : (atomic_load_explicit(&cp->mute, memory_order_relaxed) ? 1 : 0);
         cust_loop[s] = atomic_load_explicit(&cp->loop, memory_order_relaxed) ? 1 : 0;
-        cust_klock[s] = atomic_load_explicit(&cp->key_lock, memory_order_relaxed) ? 1 : 0;
-        cust_fx[s] = atomic_load_explicit(&cp->fx, memory_order_relaxed) ? 1 : 0;
-        cust_on_drift[s] = atomic_load_explicit(&cp->on_drift, memory_order_relaxed) ? 1 : 0;
+        int cfx = atomic_load_explicit(&cp->fx, memory_order_relaxed);
+        cust_fx[s] = (cfx < 0) ? 0 : ((cfx > 2) ? 2 : cfx);
+        cust_wide[s] = atomic_load_explicit(&cp->wide, memory_order_relaxed) ? 1 : 0;
+        cust_od[s] = atomic_load_explicit(&cp->on_drift, memory_order_relaxed) ? 1 : 0;
         cust_repeats[s] = atomic_load_explicit(&cp->repeats, memory_order_relaxed);
         cust_spacing[s] = ps_clampf(atomic_load_explicit(&cp->spacing, memory_order_relaxed), 1.0f, 60.0f);
         cust_lvl[s] = ps_clampf(atomic_load_explicit(&cp->level, memory_order_relaxed), 0.0f, 1.0f);
         cust_swap_mute[s] = atomic_load_explicit(&cp->swap_mute, memory_order_relaxed) ? 1 : 0;
+        cust_pitch_mute[s] = atomic_load_explicit(&eng->custom_pitch_mute[s], memory_order_acquire) ? 1 : 0;
         cust_man_trig[s] = atomic_exchange_explicit(&cp->trig, 0, memory_order_relaxed) ? 1 : 0;
-        int det_pc = atomic_load_explicit(&cp->detected_pc, memory_order_relaxed);
-        int shift = (cust_klock[s] && det_pc >= 0) ? ps_shortest_key_shift(det_pc, target_key) : 0;
-        cust_pitch_ratio[s] = pow(2.0, (double)shift / 12.0);
-        cust_drift_only[s] = (cust_on_drift[s] && any_drift_on) ? 1 : 0;
-        d2_wants[s] = (cust_loaded[s] && !cust_loop[s] && cust_on_drift[s]) ? 1 : 0;
+        cust_pitch_ratio[s] = 1.0;
         if (cust_loaded[s]) {
             any_cust_loaded = 1;
+            if (!cust_loop[s] && cust_od[s] && !cust_mute[s]) {
+                d_cust_wants[s] = 1;
+            }
         }
     }
 
     uint32_t cur_drift_seq = atomic_load_explicit(&p->drift_change_seq, memory_order_acquire);
     int mel_drift_trig[PS_MEL_VOICE_COUNT] = {0, 0, 0, 0};
-    int cust_drift_trig[PS_CUSTOM_SLOTS] = {0, 0};
     if (cur_drift_seq != eng->last_drift_seq) {
         eng->last_drift_seq = cur_drift_seq;
-        ps_pick_drift_accent(d1_tonal_wants, d1_thunder_wants, d2_wants, randomize, &eng->drift_turn, &eng->rt_rng, mel_drift_trig, cust_drift_trig);
+        ps_pick_drift_accent(e_wants, randomize, &eng->drift_turn, &eng->rt_rng, mel_drift_trig);
+    }
+
+    uint32_t cur_mid_seq = atomic_load_explicit(&p->drift_mid_seq, memory_order_acquire);
+    int cust_drift_trig[PS_CUSTOM_SLOTS] = {0, 0};
+    if (cur_mid_seq != eng->last_drift_mid_seq) {
+        eng->last_drift_mid_seq = cur_mid_seq;
+        ps_pick_drift_custom(d_cust_wants, randomize, &eng->drift_turn_d, &eng->rt_rng, cust_drift_trig);
     }
 
     int any_active = (loaded_a || loaded_b || rain_on || waves_on || creek_on || any_mel_on || any_cust_loaded);
 
-    float target_vol = ps_clampf(atomic_load_explicit(&p->volume, memory_order_relaxed), 0.0f, 1.0f);
+    float target_vol = ps_clampf(atomic_load_explicit(&p->volume, memory_order_relaxed), 0.0f, 2.0f);
     float bal = ps_clampf(atomic_load_explicit(&p->balance, memory_order_relaxed), -1.0f, 1.0f);
     float breathe = ps_clampf(atomic_load_explicit(&p->breathe, memory_order_relaxed), 0.0f, 1.0f);
     float swell_b = ps_clampf(atomic_load_explicit(&p->swell_b, memory_order_relaxed), 0.0f, 1.0f);
@@ -833,9 +1211,15 @@ void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nfram
     float dly_mix = ps_clampf(atomic_load_explicit(&p->dly_mix, memory_order_relaxed), 0.0f, 1.0f);
     float dly_ms = ps_clampf(atomic_load_explicit(&p->dly_time_ms, memory_order_relaxed), 120.0f, 1200.0f);
     float dly_fb = ps_clampf(atomic_load_explicit(&p->dly_fb, memory_order_relaxed), 0.0f, 0.82f);
+    float space_tone = ps_clampf(atomic_load_explicit(&p->space_tone, memory_order_relaxed), 0.0f, 1.0f);
+    float mood_follow = ps_clampf(atomic_load_explicit(&p->mood_follow, memory_order_relaxed), 0.0f, 1.0f);
+    float cur_mood = ps_clampf(atomic_load_explicit(&p->ui_mood, memory_order_relaxed), 0.0f, 1.0f);
+
+    float eff_rev_mix = rev_mix, eff_dly_mix = dly_mix, eff_space_tone = space_tone;
+    ps_mood_mod_fx(cur_mood, mood_follow, rev_mix, dly_mix, space_tone, &eff_rev_mix, &eff_dly_mix, &eff_space_tone);
 
     PsFXBlockCfg fx_cfg;
-    ps_fx_prepare_block(&fx_cfg, sample_rate, fx_target, rev_mix, rev_decay, dly_mix, dly_ms, dly_fb, d_tone_hz);
+    ps_fx_prepare_block(&fx_cfg, sample_rate, fx_target, eff_rev_mix, rev_decay, eff_dly_mix, dly_ms, dly_fb, eff_space_tone, d_tone_hz);
 
     float lvl_a = ps_clampf(atomic_load_explicit(&p->layer[PS_LAYER_A].level, memory_order_relaxed), 0.0f, 2.0f);
     float lvl_b = ps_clampf(atomic_load_explicit(&p->layer[PS_LAYER_B].level, memory_order_relaxed), 0.0f, 2.0f);
@@ -849,10 +1233,11 @@ void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nfram
     float fade_step = 1.0f / (float)(0.045 * sample_rate);
     float swap_step = 1.0f / (float)(2.5 * sample_rate);
     float cswap_step = 1.0f / (float)(2.0 * sample_rate);
+    float cpitch_step = 1.0f / (float)(0.35 * sample_rate);
     int swap_mute[2] = {atomic_load_explicit(&p->layer[PS_LAYER_A].swap_mute, memory_order_relaxed) ? 1 : 0,
                         atomic_load_explicit(&p->layer[PS_LAYER_B].swap_mute, memory_order_relaxed) ? 1 : 0};
-    int layer_mute[2] = {atomic_load_explicit(&p->layer[PS_LAYER_A].mute, memory_order_relaxed) ? 1 : 0,
-                         atomic_load_explicit(&p->layer[PS_LAYER_B].mute, memory_order_relaxed) ? 1 : 0};
+    int layer_mute[2] = {(solo != 0) ? ((solo != 1) ? 1 : 0) : (atomic_load_explicit(&p->layer[PS_LAYER_A].mute, memory_order_relaxed) ? 1 : 0),
+                         (solo != 0) ? ((solo != 2) ? 1 : 0) : (atomic_load_explicit(&p->layer[PS_LAYER_B].mute, memory_order_relaxed) ? 1 : 0)};
     int sw_wait[2] = {atomic_load_explicit(&eng->swap_wait[PS_LAYER_A], memory_order_acquire),
                       atomic_load_explicit(&eng->swap_wait[PS_LAYER_B], memory_order_acquire)};
     uint32_t sw_ready[2] = {atomic_load_explicit(&eng->swap_ready_idx[PS_LAYER_A], memory_order_relaxed),
@@ -877,6 +1262,12 @@ void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nfram
     }
     atomic_store_explicit(&eng->rec_rt_busy, 1, memory_order_seq_cst);
     int rec_ready = (atomic_load_explicit(&eng->rec_state, memory_order_seq_cst) == PS_REC_ACTIVE && eng->rec != NULL);
+
+    float block_max_l = 0.0f;
+    float block_max_r = 0.0f;
+    float block_sum_sq_l = 0.0f;
+    float block_sum_sq_r = 0.0f;
+    float block_beat_peak = 0.0f;
 
     for (uint32_t i = 0; i < nframes; i++) {
         eng->smooth_vol += smooth_c * (target_vol - eng->smooth_vol);
@@ -973,6 +1364,20 @@ void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nfram
                     eng->custom_mute_fade[s] = 1.0f;
                 }
             }
+
+            if (!playing || !cust_ready[s]) {
+                eng->custom_pitch_fade[s] = cust_pitch_mute[s] ? 0.0f : 1.0f;
+            } else if (cust_pitch_mute[s]) {
+                eng->custom_pitch_fade[s] -= cpitch_step;
+                if (eng->custom_pitch_fade[s] < 0.0f) {
+                    eng->custom_pitch_fade[s] = 0.0f;
+                }
+            } else if (eng->custom_pitch_fade[s] < 1.0f) {
+                eng->custom_pitch_fade[s] += cpitch_step;
+                if (eng->custom_pitch_fade[s] > 1.0f) {
+                    eng->custom_pitch_fade[s] = 1.0f;
+                }
+            }
         }
 
         if (rain_on) {
@@ -1006,6 +1411,17 @@ void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nfram
             eng->creek.fade -= fade_step;
             if (eng->creek.fade < 0.0f) {
                 eng->creek.fade = 0.0f;
+            }
+        }
+        if (solo != 0) {
+            eng->mel_solo_fade -= fade_step;
+            if (eng->mel_solo_fade < 0.0f) {
+                eng->mel_solo_fade = 0.0f;
+            }
+        } else {
+            eng->mel_solo_fade += fade_step;
+            if (eng->mel_solo_fade > 1.0f) {
+                eng->mel_solo_fade = 1.0f;
             }
         }
 
@@ -1053,9 +1469,11 @@ void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nfram
         }
 
         float d_acc_dry_l = 0.0f, d_acc_dry_r = 0.0f;
+        float d_acc_rev_l = 0.0f, d_acc_rev_r = 0.0f;
         float d_acc_fx_l = 0.0f, d_acc_fx_r = 0.0f;
         float d_loop_dry_l = 0.0f, d_loop_dry_r = 0.0f;
         float d_loop_fx_l = 0.0f, d_loop_fx_r = 0.0f;
+        float d_cust_rd_l = 0.0f, d_cust_rd_r = 0.0f;
 
         if (eng->play_fade > 1e-5f) {
             for (int v = 0; v < PS_MEL_VOICE_COUNT; v++) {
@@ -1063,12 +1481,16 @@ void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nfram
                 mel_cfg[v].manual_trig = (i == 0) ? mel_man_trig[v] : 0;
                 mel_cfg[v].drift_trig = (i == 0) ? mel_drift_trig[v] : 0;
             }
-            ps_melodic_process_sample(&eng->melodic, mel_cfg, target_key, scale_mode, randomize, any_drift_on, 1, &eng->accent_guard_sec,
-                                      &eng->last_accent_slot, &eng->rt_rng, sample_rate, &d_acc_dry_l, &d_acc_dry_r, &d_acc_fx_l, &d_acc_fx_r);
-            d_acc_dry_l *= eng->play_fade;
-            d_acc_dry_r *= eng->play_fade;
-            d_acc_fx_l *= eng->play_fade;
-            d_acc_fx_r *= eng->play_fade;
+            ps_melodic_process_sample(&eng->melodic, mel_cfg, target_key, scale_mode, randomize, any_drift_on, active_drift_semi, 1, &eng->accent_guard_sec,
+                                      &eng->last_accent_slot, &eng->rt_rng, sample_rate, &d_acc_dry_l, &d_acc_dry_r, &d_acc_rev_l, &d_acc_rev_r, &d_acc_fx_l,
+                                      &d_acc_fx_r);
+            float mel_g = eng->play_fade * eng->mel_solo_fade;
+            d_acc_dry_l *= mel_g;
+            d_acc_dry_r *= mel_g;
+            d_acc_rev_l *= mel_g;
+            d_acc_rev_r *= mel_g;
+            d_acc_fx_l *= mel_g;
+            d_acc_fx_r *= mel_g;
         } else {
             int any_aud = 0;
             for (int v = 0; v < PS_MEL_VOICE_COUNT; v++) {
@@ -1082,8 +1504,9 @@ void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nfram
                 }
             }
             if (any_aud) {
-                ps_melodic_process_sample(&eng->melodic, mel_cfg, target_key, scale_mode, randomize, any_drift_on, 0, &eng->accent_guard_sec,
-                                          &eng->last_accent_slot, &eng->rt_rng, sample_rate, &d_acc_dry_l, &d_acc_dry_r, &d_acc_fx_l, &d_acc_fx_r);
+                ps_melodic_process_sample(&eng->melodic, mel_cfg, target_key, scale_mode, randomize, any_drift_on, active_drift_semi, 0, &eng->accent_guard_sec,
+                                          &eng->last_accent_slot, &eng->rt_rng, sample_rate, &d_acc_dry_l, &d_acc_dry_r, &d_acc_rev_l, &d_acc_rev_r,
+                                          &d_acc_fx_l, &d_acc_fx_r);
                 for (int v = 0; v < PS_MEL_VOICE_COUNT; v++) {
                     if (eng->mel_audition[v]) {
                         PsMelVoiceDSP *vd = &eng->melodic.v[v];
@@ -1108,15 +1531,16 @@ void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nfram
             float cl = 0.0f, cr = 0.0f;
             if (cust_ready[s]) {
                 int do_ct = (i == 0 && cust_man_trig[s] && !cust_loop[s]) ? 1 : 0;
+                int do_dt = (i == 0 && cust_drift_trig[s] && !cust_loop[s]) ? 1 : 0;
                 if (eng->play_fade > 1e-5f) {
                     eng->cust_audition[s] = 0;
-                    int do_cd = (i == 0 && cust_drift_trig[s]) ? 1 : 0;
                     ps_custom_process_sample(&eng->custom[s], eng->custom_l[s], eng->custom_r[s], eng->custom_frames[s], eng->custom_accent_frames[s],
-                                             eng->custom_sr[s], eng->custom_gen[s], cust_loop[s], cust_pitch_ratio[s], randomize, cust_spacing[s],
-                                             cust_repeats[s], cust_drift_only[s], do_ct, do_cd, 4 + s, &eng->accent_guard_sec, &eng->last_accent_slot,
-                                             &eng->rt_rng, sample_rate, &cl, &cr);
+                                             eng->custom_sr[s], eng->custom_gen[s], cust_loop[s], cust_wide[s], cust_od[s], any_drift_on, do_dt,
+                                             cust_pitch_ratio[s], randomize, cust_spacing[s], cust_repeats[s], do_ct, 4 + s, &eng->accent_guard_sec,
+                                             &eng->last_accent_slot, &eng->rt_rng, sample_rate, &cl, &cr);
                     float csw_g = 0.5f * (1.0f - cosf((float)M_PI * eng->custom_swap_fade[s]));
-                    float cg = cust_lvl[s] * eng->play_fade * csw_g * eng->custom_mute_fade[s];
+                    float cpit_g = 0.5f * (1.0f - cosf((float)M_PI * eng->custom_pitch_fade[s]));
+                    float cg = cust_lvl[s] * eng->play_fade * csw_g * cpit_g * eng->custom_mute_fade[s];
                     cl *= cg;
                     cr *= cg;
                 } else if (!cust_loop[s]) {
@@ -1125,10 +1549,13 @@ void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nfram
                     }
                     if (eng->cust_audition[s]) {
                         double saved_t = eng->custom[s].trig_timer;
+                        uint32_t saved_done = eng->custom[s].accent_done;
                         ps_custom_process_sample(&eng->custom[s], eng->custom_l[s], eng->custom_r[s], eng->custom_frames[s], eng->custom_accent_frames[s],
-                                                 eng->custom_sr[s], eng->custom_gen[s], 0, cust_pitch_ratio[s], randomize, cust_spacing[s], cust_repeats[s], 1,
-                                                 do_ct, 0, 4 + s, &eng->accent_guard_sec, &eng->last_accent_slot, &eng->rt_rng, sample_rate, &cl, &cr);
+                                                 eng->custom_sr[s], eng->custom_gen[s], 0, cust_wide[s], 0, 0, 0, cust_pitch_ratio[s], randomize,
+                                                 cust_spacing[s], cust_repeats[s], do_ct, 4 + s, &eng->accent_guard_sec, &eng->last_accent_slot, &eng->rt_rng,
+                                                 sample_rate, &cl, &cr);
                         eng->custom[s].trig_timer = saved_t;
+                        eng->custom[s].accent_done = saved_done;
                         cl *= cust_lvl[s];
                         cr *= cust_lvl[s];
                         if (eng->custom[s].rep_left == 0) {
@@ -1151,22 +1578,15 @@ void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nfram
                 eng->cust_audition[s] = 0;
             }
 
-            if (cust_loop[s]) {
-                if (cust_fx[s]) {
-                    d_loop_fx_l += cl;
-                    d_loop_fx_r += cr;
-                } else {
-                    d_loop_dry_l += cl;
-                    d_loop_dry_r += cr;
-                }
+            if (cust_fx[s] == 2) {
+                d_cust_rd_l += cl;
+                d_cust_rd_r += cr;
+            } else if (cust_fx[s] == 1) {
+                d_loop_fx_l += cl;
+                d_loop_fx_r += cr;
             } else {
-                if (cust_fx[s]) {
-                    d_acc_fx_l += cl;
-                    d_acc_fx_r += cr;
-                } else {
-                    d_acc_dry_l += cl;
-                    d_acc_dry_r += cr;
-                }
+                d_loop_dry_l += cl;
+                d_loop_dry_r += cr;
             }
         }
 
@@ -1175,19 +1595,43 @@ void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nfram
         float ga = eng->smooth_gain_a * eng->layer_fade[PS_LAYER_A] * eng->mute_fade[PS_LAYER_A] * sw_ga * ba * eng->play_fade;
         float gb = eng->smooth_gain_b * eng->layer_fade[PS_LAYER_B] * eng->mute_fade[PS_LAYER_B] * sw_gb * bb * sw_gain * eng->play_fade;
 
-        float fl = 0.0f, fr = 0.0f;
+        float beat_l = d_acc_dry_l + d_acc_rev_l + d_acc_fx_l + d_loop_dry_l + d_loop_fx_l + d_cust_rd_l;
+        float beat_r = d_acc_dry_r + d_acc_rev_r + d_acc_fx_r + d_loop_dry_r + d_loop_fx_r + d_cust_rd_r;
+        float b_abs = fmaxf(fabsf(beat_l), fabsf(beat_r));
+        if (b_abs > block_beat_peak) {
+            block_beat_peak = b_abs;
+        }
+
+        float fl = 0.0f, fr = 0.0f, pre_l = 0.0f, pre_r = 0.0f;
         ps_mix_fx_sample(fx, &fx_cfg, d_dissolve, eng->smooth_vol, al_s * ga, ar_s * ga, bl_s * gb, br_s * gb, bed_l, bed_r, d_acc_dry_l, d_acc_dry_r,
-                         d_acc_fx_l, d_acc_fx_r, d_loop_dry_l, d_loop_dry_r, d_loop_fx_l, d_loop_fx_r, &fl, &fr);
+                         d_acc_rev_l, d_acc_rev_r, d_acc_fx_l, d_acc_fx_r, d_loop_dry_l, d_loop_dry_r, d_loop_fx_l, d_loop_fx_r, d_cust_rd_l, d_cust_rd_r, &fl,
+                         &fr, &pre_l, &pre_r);
         out_l[i] = fl;
         out_r[i] = fr;
-        if (rec_ready) {
+        if (rec_ready && eng->play_fade > 1e-5f) {
             ps_rec_push_sample(eng->rec, fl, fr);
         }
 
-        float pl = fabsf(fl);
-        float pr = fabsf(fr);
-        eng->peak_l = (pl > eng->peak_l) ? pl : (eng->peak_l * 0.9992f);
-        eng->peak_r = (pr > eng->peak_r) ? pr : (eng->peak_r * 0.9992f);
+        block_sum_sq_l += pre_l * pre_l;
+        block_sum_sq_r += pre_r * pre_r;
+        float pl = fabsf(pre_l);
+        float pr = fabsf(pre_r);
+        if (pl > block_max_l) {
+            block_max_l = pl;
+        }
+        if (pr > block_max_r) {
+            block_max_r = pr;
+        }
+    }
+
+    float cust_loop_rem[PS_CUSTOM_SLOTS] = {0.0f, 0.0f};
+    for (int s = 0; s < PS_CUSTOM_SLOTS; s++) {
+        if (cust_ready[s] && cust_loop[s] && eng->custom_sr[s] > 0.0 && cust_pitch_ratio[s] > 0.0) {
+            double rem_f = (double)eng->custom_frames[s] - eng->custom[s].loop_pos;
+            if (rem_f > 0.0) {
+                cust_loop_rem[s] = (float)(rem_f / (eng->custom_sr[s] * cust_pitch_ratio[s]));
+            }
+        }
     }
 
     atomic_store_explicit(&eng->rec_rt_busy, 0, memory_order_release);
@@ -1196,14 +1640,42 @@ void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nfram
     }
     atomic_store_explicit(&eng->ring_read, r_idx, memory_order_release);
 
-    if (eng->peak_l < 1e-5f) {
+    float peak_decay = expf(-(float)nframes / (0.26f * (float)sample_rate));
+    eng->peak_l = (block_max_l > eng->peak_l) ? block_max_l : (eng->peak_l * peak_decay);
+    eng->peak_r = (block_max_r > eng->peak_r) ? block_max_r : (eng->peak_r * peak_decay);
+    if (eng->peak_l < 1e-4f) {
         eng->peak_l = 0.0f;
     }
-    if (eng->peak_r < 1e-5f) {
+    if (eng->peak_r < 1e-4f) {
         eng->peak_r = 0.0f;
     }
     atomic_store_explicit(&p->ui_peak_l, eng->peak_l, memory_order_relaxed);
     atomic_store_explicit(&p->ui_peak_r, eng->peak_r, memory_order_relaxed);
+    float blk_dt = (float)nframes / (float)sample_rate;
+    float blk_rms_l = sqrtf(block_sum_sq_l / (float)nframes);
+    float blk_rms_r = sqrtf(block_sum_sq_r / (float)nframes);
+    float rms_a = 1.0f - expf(-blk_dt / 0.18f);
+    eng->rms_l += rms_a * (blk_rms_l - eng->rms_l);
+    eng->rms_r += rms_a * (blk_rms_r - eng->rms_r);
+    if (eng->rms_l < 1e-4f) {
+        eng->rms_l = 0.0f;
+    }
+    if (eng->rms_r < 1e-4f) {
+        eng->rms_r = 0.0f;
+    }
+    atomic_store_explicit(&p->ui_rms_l, eng->rms_l, memory_order_relaxed);
+    atomic_store_explicit(&p->ui_rms_r, eng->rms_r, memory_order_relaxed);
+    float beat_slow_a = 1.0f - expf(-blk_dt / 0.35f);
+    eng->beat_env_slow += beat_slow_a * (block_beat_peak - eng->beat_env_slow);
+    float beat_floor = fmaxf(0.012f, eng->beat_env_slow * 1.08f);
+    float beat_denom = fmaxf(0.08f, eng->beat_env_slow * 1.15f);
+    float beat_hit = ps_clampf(((block_beat_peak - beat_floor) / beat_denom) * 1.35f, 0.0f, 1.0f);
+    float beat_decay = expf(-blk_dt / 0.28f);
+    eng->beat_pulse = (beat_hit > eng->beat_pulse) ? beat_hit : (eng->beat_pulse * beat_decay);
+    if (eng->beat_pulse < 1e-4f) {
+        eng->beat_pulse = 0.0f;
+    }
+    atomic_store_explicit(&p->ui_beat_pulse, eng->beat_pulse, memory_order_relaxed);
     atomic_store_explicit(&p->layer[PS_LAYER_A].ui_swap_gain, eng->swap_fade[PS_LAYER_A], memory_order_relaxed);
     atomic_store_explicit(&p->layer[PS_LAYER_B].ui_swap_gain, eng->swap_fade[PS_LAYER_B], memory_order_relaxed);
     for (int v = 0; v < PS_MEL_VOICE_COUNT; v++) {
@@ -1211,8 +1683,19 @@ void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nfram
         atomic_store_explicit(&p->mel_voice[v].ui_next, (float)eng->melodic.v[v].next_trig_sec, memory_order_relaxed);
     }
     for (int s = 0; s < PS_CUSTOM_SLOTS; s++) {
+        atomic_store_explicit(&eng->custom_pitch_gain[s], eng->custom_pitch_fade[s], memory_order_relaxed);
+        int acc_busy = (eng->custom[s].rep_left > 0) ? 1 : 0;
+        for (int v = 0; v < PS_CUSTOM_VOICES && !acc_busy; v++) {
+            if (eng->custom[s].voices[v].active) {
+                acc_busy = 1;
+            }
+        }
+        atomic_store_explicit(&eng->custom_accent_busy[s], acc_busy, memory_order_relaxed);
         atomic_store_explicit(&p->custom[s].ui_swap_gain, eng->custom_swap_fade[s], memory_order_relaxed);
         atomic_store_explicit(&p->custom[s].ui_elapsed, (cust_ready[s] && !cust_loop[s]) ? (float)eng->custom[s].trig_timer : 0.0f, memory_order_relaxed);
         atomic_store_explicit(&p->custom[s].ui_next, (float)eng->custom[s].next_trig_sec, memory_order_relaxed);
+        atomic_store_explicit(&p->custom[s].ui_loop_wraps, eng->custom[s].loop_wraps, memory_order_relaxed);
+        atomic_store_explicit(&p->custom[s].ui_loop_rem, cust_loop_rem[s], memory_order_relaxed);
+        atomic_store_explicit(&p->custom[s].ui_accent_done, eng->custom[s].accent_done, memory_order_relaxed);
     }
 }

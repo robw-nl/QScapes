@@ -63,59 +63,64 @@ typedef enum {
 
 /** @brief Lock-free parameters for a single independent Layer D1 procedural voice. */
 typedef struct {
-    _Atomic int enabled;      /**< 1 = voice active */
-    _Atomic int fx;           /**< 1 = route voice to Post-Cloud Space */
-    _Atomic int on_drift;     /**< 1 = trigger on Layer A/B pitch-drift shifts */
+    _Atomic int enabled;    /**< 1 = voice active */
+    _Atomic int fx;         /**< 0 = Off, 1 = Reverb only, 2 = Reverb + Delay */
+    _Atomic int on_drift;   /**< 1 = trigger on Layer A/B pitch-drift shifts */
     _Atomic int repeats;      /**< Strikes per trigger 1 .. 3 (ignored on Thunder) */
     _Atomic int trig;         /**< UI -> RT manual test strike trigger (1 = strike now) */
     _Atomic float level;      /**< Voice gain 0.0 .. 1.0 */
     _Atomic float spacing;    /**< Auto-trigger interval 1.0 .. 60.0 s */
     _Atomic float ui_elapsed; /**< RT -> UI elapsed seconds since last trigger */
-    _Atomic float ui_next; /**< RT -> UI active target interval in seconds */
+    _Atomic float ui_next;    /**< RT -> UI active target interval in seconds */
 } PsMelVoiceParams;
 
 #define PS_CUSTOM_SLOTS 2
 
-/** @brief Lock-free parameters for a single Layer D external sample slot (D2 / D3). */
+/** @brief Lock-free parameters for a single Layer D external sample slot (D1 / D2). */
 typedef struct {
-    _Atomic int mute; /**< 1 = mute slot output (keeps loop phase-aligned) */
-    _Atomic int loop; /**< 0 = Accent (capped 12 s), 1 = Continuous Loop */
-    _Atomic int key_lock; /**< 1 = auto-transpose detected root to target_key */
-    _Atomic int fx; /**< 1 = route to Post-Cloud Space when active */
-    _Atomic int on_drift; /**< 1 = trigger on pitch-drift shifts (Accent mode) */
-    _Atomic int repeats; /**< Strikes per trigger 1 .. 3 (Accent mode) */
-    _Atomic float spacing; /**< Auto-trigger interval 1.0 .. 60.0 s (Accent mode) */
-    _Atomic float level; /**< Custom sample gain 0.0 .. 1.0 */
-    _Atomic int loaded; /**< 1 if a custom sample is loaded */
-    _Atomic int detected_pc; /**< Detected root pitch class (0..11) or -1 */
-    _Atomic int trig; /**< UI -> RT one-shot manual test trigger */
-    _Atomic int swap_mute; /**< 1 = smooth 2.0 s fade-out for Loop swap */
-    _Atomic float ui_swap_gain; /**< Current custom swap fade envelope 0.0 .. 1.0 */
-    _Atomic float ui_elapsed; /**< RT -> UI elapsed seconds since last trigger */
-    _Atomic float ui_next; /**< RT -> UI active target interval in seconds */
+    _Atomic int mute;                /**< 1 = mute slot output (keeps loop phase-aligned) */
+    _Atomic int loop;                /**< 0 = Accent (capped 12 s), 1 = Continuous Loop (mutex with on_drift) */
+    _Atomic int key_lock;            /**< 1 = auto-transpose detected root to target_key */
+    _Atomic int fx;                  /**< 0 = Off, 1 = Reverb glue (22%), 2 = Reverb + Delay (25%) */
+    _Atomic int wide;                /**< 1 = Mid-Side stereo expander with ~130 Hz mono bass crossover */
+    _Atomic int on_drift;            /**< 1 = trigger One-Shot on Layer A/B Drift Midpoint (mutex with loop) */
+    _Atomic int repeats;             /**< Strikes per trigger 1 .. 3 (Accent mode) */
+    _Atomic float spacing;           /**< Auto-trigger quiet gap 1.0 .. 60.0 s (Accent mode) */
+    _Atomic float level;             /**< Custom sample gain 0.0 .. 1.0 */
+    _Atomic int loaded;              /**< 1 if a custom sample is loaded */
+    _Atomic int detected_pc;         /**< Detected root pitch class (0..11) or -1 */
+    _Atomic int trig;                /**< UI -> RT one-shot manual test trigger */
+    _Atomic int swap_mute;           /**< 1 = smooth 2.0 s fade-out for Loop swap */
+    _Atomic float ui_swap_gain;      /**< Current custom swap fade envelope 0.0 .. 1.0 */
+    _Atomic float ui_elapsed;        /**< RT -> UI elapsed quiet-gap seconds since clip ended */
+    _Atomic float ui_next;           /**< RT -> UI active target interval in seconds */
+    _Atomic uint32_t ui_loop_wraps;  /**< RT -> UI loop boundary wrap counter */
+    _Atomic float ui_loop_rem;       /**< RT -> UI remaining seconds in current loop pass */
+    _Atomic uint32_t ui_accent_done; /**< RT -> UI completed One-Shot playback counter */
+    _Atomic float ui_crest;          /**< Off-RT peak-to-RMS crest factor (higher = more percussive) */
 } PsCustomParams;
 
 /** @brief Lock-free parameters for a single PaulStretch layer. */
 typedef struct {
-    _Atomic int mute; /**< 1 = mute layer output (keeps playhead aligned) */
-    _Atomic int freeze; /**< 1 = lock readhead at current position */
-    _Atomic int ping_pong; /**< 1 = bounce at file edges, 0 = wrap */
+    _Atomic int mute;         /**< 1 = mute layer output (keeps playhead aligned) */
+    _Atomic int freeze;       /**< 1 = lock readhead at current position */
+    _Atomic int ping_pong;    /**< 1 = bounce at file edges, 0 = wrap */
     _Atomic int key_lock;     /**< 1 = auto-transpose detected root to target_key */
     _Atomic int drift_on;     /**< 1 = slow mode-aware harmonic pitch drift, 0 = static */
     _Atomic float level;      /**< Independent layer gain 0.0 .. 2.0 (1.0 = unity) */
     _Atomic float stretch;    /**< Stretch factor 1.0 .. 100.0 */
     _Atomic float pitch_semi; /**< Base pitch shift -12.0 .. +12.0 semitones */
     _Atomic float tone_hz;    /**< Spectral low-pass warmth 400 .. 14000 Hz */
-    _Atomic float hpf_hz; /**< Spectral high-pass pocket 20 .. 1200 Hz */
-    _Atomic float shimmer; /**< +1 octave spectral blend 0.0 .. 1.0 */
-    _Atomic float fifth; /**< +5th (3:2) harmonic spectral blend 0.0 .. 1.0 */
-    _Atomic float sub_oct; /**< -1 octave spectral blend 0.0 .. 1.0 */
+    _Atomic float hpf_hz;     /**< Spectral high-pass pocket 20 .. 1200 Hz */
+    _Atomic float shimmer;    /**< +1 octave spectral blend 0.0 .. 1.0 */
+    _Atomic float fifth;      /**< +5th (3:2) harmonic spectral blend 0.0 .. 1.0 */
+    _Atomic float sub_oct;    /**< -1 octave spectral blend 0.0 .. 1.0 */
 
     /* UI -> Worker seek request (-1.0 = none, 0.0..1.0 = normalized target) */
     _Atomic float seek_req;
     _Atomic float trim_start; /**< Normalized playback start trim 0.0 .. 0.98 */
-    _Atomic float trim_end; /**< Normalized playback end trim 0.02 .. 1.0 */
-    _Atomic int swap_mute; /**< 1 = smooth 2.5 s fade-out for Roll / Auto swap */
+    _Atomic float trim_end;   /**< Normalized playback end trim 0.02 .. 1.0 */
+    _Atomic int swap_mute;    /**< 1 = smooth 2.5 s fade-out for Roll / Auto swap */
 
     /* Worker / RT -> UI telemetry */
     _Atomic float ui_pos_norm;   /**< Current playhead position 0.0 .. 1.0 */
@@ -131,16 +136,17 @@ typedef struct {
     _Atomic int win_idx;          /**< PsWinSize (0..1) */
     _Atomic int target_key;       /**< Target guitar key pitch class (0..11, 0=C, 9=A) */
     _Atomic int key_auto;         /**< 1 = auto-rotate Target Key over time */
-    _Atomic int scale_mode;       /**< PsScaleMode (0..6) */
-    _Atomic int mode_auto;        /**< 1 = auto-rotate Scale Mode over time */
-    _Atomic int modal_sieve;      /**< 1 = boost in-scale FFT bins & attenuate out-of-scale bins */
-    _Atomic int randomize;        /**< 1 = organic random drift intervals & swell timing, 0 = deterministic */
-    _Atomic float balance;        /**< -1.0=Layer A only .. 0.0=Equal .. +1.0=Layer B only */
-    _Atomic float breathe;        /**< Organic slow cross-breathing depth 0.0 .. 1.0 */
+    _Atomic int scale_mode; /**< PsScaleMode (0..6) */
+    _Atomic int mode_auto; /**< 1 = auto-rotate Scale Mode over time */
+    _Atomic int modal_sieve; /**< 1 = boost in-scale FFT bins & attenuate out-of-scale bins */
+    _Atomic int randomize; /**< 0 = Off, 1 = organic random timing/drift/swells, 2 = + shuffle Layer D playlists */
+    _Atomic float balance; /**< -1.0=Layer A only .. 0.0=Equal .. +1.0=Layer B only */
+    _Atomic float breathe; /**< Organic slow cross-breathing depth 0.0 .. 1.0 */
     _Atomic float tone_lfo;       /**< Slow LFO warmth filter sweep depth 0.0 .. 1.0 */
     _Atomic float swell_b;        /**< Layer B pre-FX bloom/gap swell depth 0.0 .. 1.0 */
     _Atomic float drift_hold_sec; /**< Hold duration per pitch-drift step (10.0 .. 60.0 s) */
-    _Atomic float volume;         /**< Master output gain 0.0 .. 1.0 */
+    _Atomic float mood_follow;    /**< Spectral centroid Mood Follow modulation depth 0.0 .. 1.0 */
+    _Atomic float volume;         /**< Master output gain 0.0 .. 2.0 (1.0 = unity) */
 
     /* Post-Cloud Stereo Hall Reverb & Ambient Ping-Pong Delay */
     _Atomic int fx_target;     /**< 0 = Off, 1 = Layer B only, 2 = Both (A + B) */
@@ -148,33 +154,40 @@ typedef struct {
     _Atomic float rev_decay;   /**< Hall Reverb tail length 0.0 .. 1.0 */
     _Atomic float dly_mix;     /**< Ping-Pong Delay wet return 0.0 .. 1.0 */
     _Atomic float dly_time_ms; /**< Ambient delay time 120.0 .. 1200.0 ms */
-    _Atomic float dly_fb;      /**< Delay feedback 0.0 .. 0.82 */
+    _Atomic float dly_fb; /**< Delay feedback 0.0 .. 0.82 */
+    _Atomic float space_tone; /**< Post-Cloud Reverb/Delay damping tone 0.0 (dark) .. 1.0 (bright) */
 
     /* Layer C — Independent Atmospheric Beds (Unstretched) */
     /**< 1 = Soft Rain active */
-    _Atomic int rain_on;       /**< 1 = Soft Rain active */
-    _Atomic float rain_level;  /**< Soft Rain gain 0.0 .. 1.0 */
-    _Atomic int waves_on;      /**< 1 = Ocean Waves active */
+    _Atomic int rain_on; /**< 1 = Soft Rain active */
+    _Atomic float rain_level; /**< Soft Rain gain 0.0 .. 1.0 */
+    _Atomic int waves_on; /**< 1 = Ocean Waves active */
     _Atomic float waves_level; /**< Ocean Waves gain 0.0 .. 1.0 */
-    _Atomic int creek_on;      /**< 1 = Running Creek active */
+    _Atomic int creek_on; /**< 1 = Running Creek active */
     _Atomic float creek_level; /**< Running Creek gain 0.0 .. 1.0 */
 
     /* Layer D1 — Melodic Accent (Distant Bell / Singing Bowl) */
     PsMelVoiceParams mel_voice[PS_MEL_VOICE_COUNT]; /**< Independent Layer D1 voices (Bell, Bowl, Sparkle, Thunder) */
     _Atomic float layer_d_dissolve; /**< Layer D -> Cloud Smear / Dissolve send 0.0 .. 1.0 */
-    _Atomic float layer_d_tone_hz; /**< Layer D stereo 1-pole LP warmth 400 .. 14000 Hz */            /**< Layer D -> Cloud Smear / Dissolve send 0.0 .. 1.0 */
+    _Atomic float layer_d_tone_hz; /**< Layer D stereo 1-pole LP warmth 400 .. 14000 Hz */
 
     /* Layer D2 — Custom Unstretched Sample (Accent or Loop) */
     PsCustomParams custom[PS_CUSTOM_SLOTS]; /**< Independent Layer D2 & D3 external sample slots */
 
     _Atomic uint32_t drift_change_seq; /**< Worker -> RT counter incremented on drift steps */
-    _Atomic uint32_t stop_reset_seq; /**< UI -> Worker/RT counter incremented on Stop reset */
+    _Atomic uint32_t drift_mid_seq;    /**< Worker -> RT/UI counter incremented at Drift Hold midpoint */
+    _Atomic uint32_t stop_reset_seq;   /**< UI -> Worker/RT counter incremented on Stop reset */
+    _Atomic int solo_target;           /**< 0 = off, 1 = Layer A, 2 = Layer B, 3 = D1, 4 = D2 */
 
     PsLayerParams layer[PS_LAYER_COUNT];
 
     /* RT -> UI telemetry */
-    _Atomic float ui_peak_l; /**< Output peak L 0.0 .. 1.0 */
-    _Atomic float ui_peak_r; /**< Output peak R 0.0 .. 1.0 */
+    _Atomic float ui_peak_l;     /**< Output peak L 0.0 .. 1.0 */
+    _Atomic float ui_peak_r;     /**< Output peak R 0.0 .. 1.0 */
+    _Atomic float ui_rms_l;      /**< Output RMS L 0.0 .. 1.0 */
+    _Atomic float ui_rms_r;      /**< Output RMS R 0.0 .. 1.0 */
+    _Atomic float ui_mood;       /**< Smoothed pre-shaping spectral mood 0.0 (dark) .. 1.0 (bright) */
+    _Atomic float ui_beat_pulse; /**< Non-stretched Layer D/E transient beat pulse 0.0 .. 1.0 */
 } PsParams;
 
 /**
@@ -201,10 +214,10 @@ PsParams *ps_engine_params(PsEngine *eng);
 void ps_engine_stop_reset(PsEngine *eng);
 
 /**
-* @brief Loads an audio file (WAV/FLAC/MP3/OGG via libsndfile) into Layer A or B.
-*        Safe to call from the UI thread while JACK is running (never locks RT thread).
-* @return 0 on success, -1 on error.
-*/
+ * @brief Loads an audio file (WAV/FLAC/MP3/OGG via libsndfile) into Layer A or B.
+ *        Safe to call from the UI thread while JACK is running (never locks RT thread).
+ * @return 0 on success, -1 on error.
+ */
 int ps_engine_load_file(PsEngine *eng, int layer_idx, const char *path, char *out_info, size_t info_sz);
 
 /**
@@ -226,11 +239,12 @@ void ps_engine_clear_layer(PsEngine *eng, int layer_idx);
 double ps_engine_layer_duration(PsEngine *eng, int layer_idx);
 
 /**
- * @brief Loads an unstretched custom audio file into Layer D2 (slot 0) or D3 (slot 1)
+ * @brief Loads an unstretched custom audio file into Layer D1 (slot 0) or D2 (slot 1)
  *        (UI thread only, lock-free RT handshake).
+ * @param lead_mode Non-zero when slot is in Lead mode (skips RubberBand for pitched clips >= 3 s).
  * @return 0 on success, -1 on error.
  */
-int ps_engine_load_custom(PsEngine *eng, int slot, const char *path, char *out_info, size_t info_sz);
+int ps_engine_load_custom(PsEngine *eng, int slot, const char *path, int lead_mode, char *out_info, size_t info_sz);
 
 /**
  * @brief Unloads a Layer D custom sample slot cleanly (UI thread only, lock-free RT handshake).
@@ -238,32 +252,47 @@ int ps_engine_load_custom(PsEngine *eng, int slot, const char *path, char *out_i
 void ps_engine_clear_custom(PsEngine *eng, int slot);
 
 /**
+ * @brief Returns the loaded custom sample duration in seconds for slot 0/1, or 0.0 if empty.
+ *        Safe to call from the UI thread (never touches the RT audio thread).
+ */
+double ps_engine_custom_duration(PsEngine *eng, int slot);
+
+/**
  * @brief RT-safe JACK audio callback entry point.
  *        Strictly zero locks, heap allocations, blocking, or I/O.
  */
 void ps_engine_process(PsEngine *eng, float *out_l, float *out_r, uint32_t nframes, double sample_rate);
+
+/** @brief Optional Layer D playlist & Layer E automation snapshot for offline export parity. */
+typedef struct {
+    const char *const *custom_paths[PS_CUSTOM_SLOTS]; /**< Playlist file paths per D slot (NULL if none) */
+    int custom_count[PS_CUSTOM_SLOTS];                /**< Number of clips in each D playlist */
+    int custom_start_idx[PS_CUSTOM_SLOTS];            /**< Active clip index at export start */
+    double custom_swap_sec[PS_CUSTOM_SLOTS];          /**< Loop swap interval (1..240 s; >240 = Hold) */
+    int custom_key_mode[PS_CUSTOM_SLOTS];             /**< 0 = Off, 1 = Key Follow, 2 = Lead Target Key */
+    int mel_roll[PS_MEL_VOICE_COUNT];                 /**< 1 = auto-rotate Layer E voice variants 1..3 */
+} PsExportCfg;
 
 /**
  * @brief Renders a faster-than-realtime stereo track to 24-bit FLAC or WAV.
  *        Safe to call from a background GTask thread; never touches live RT DSP state.
  * @param eng          Engine instance (reads current PsParams and snapshots loaded audio).
  * @param out_path     Destination path (.wav writes 24-bit WAV; otherwise 24-bit FLAC).
+ * @param title        Optional metadata title tag (e.g. active session name).
  * @param duration_sec Target length in seconds (clamped to 15.0 .. 900.0).
  * @param song_fade    1 = 3 s cosine fade-in & fade-out (song); 0 = 4 s seamless loop crossfade.
+ * @param cfg          Optional playlist & automation snapshot (NULL = single-clip snapshot).
  * @param progress     Optional atomic float updated with 0.0 .. 1.0 progress.
  * @param cancel_flag  Optional atomic int; set non-zero to abort and remove partial output.
  * @return 0 on success, 1 if cancelled, -2 if nothing active to export, -1 on I/O or memory error.
  */
-int ps_engine_export_file(PsEngine *eng, const char *out_path, double duration_sec, int song_fade, _Atomic float *progress, _Atomic int *cancel_flag);
+int ps_engine_export_file(PsEngine *eng, const char *out_path, const char *title, double duration_sec, int song_fade, const PsExportCfg *cfg,
+                          _Atomic float *progress, _Atomic int *cancel_flag);
 
 /**
  * @brief Starts lock-free live stereo recording to 24-bit FLAC or WAV (3 s auto fade-in & fade-out).
- * @param eng          Engine instance.
- * @param out_path     Destination path (.wav writes 24-bit WAV; otherwise 24-bit FLAC).
- * @param max_sec      Auto-stop duration in seconds, or <= 0.0 for unlimited until stopped manually.
- * @return 0 on success, -1 on error.
  */
-int ps_engine_rec_start(PsEngine *eng, const char *out_path, double max_sec);
+int ps_engine_rec_start(PsEngine *eng, const char *out_path, const char *title, double max_sec);
 
 /**
  * @brief Stops live recording cleanly, applies 3 s fade-out to buffered tail, and closes file.
@@ -281,8 +310,24 @@ int ps_engine_rec_stop(PsEngine *eng);
 int ps_engine_rec_status(PsEngine *eng, double *out_elapsed, int *out_auto_end);
 
 /**
+ * @brief Returns the number of frames dropped due to ring overruns during the most recent live recording.
+ */
+uint64_t ps_engine_rec_dropped(PsEngine *eng);
+
+/**
+ * @brief Embeds a PNG image as a Front Cover PICTURE metadata block into an existing FLAC file (no-op for non-FLAC).
+ * @return 0 on success (or non-FLAC skip), -1 on I/O or format error (original file left intact).
+ */
+int ps_flac_embed_png(const char *flac_path, const uint8_t *png_data, size_t png_len);
+
+/**
  * @brief Returns short note name ("C", "C#", ..., "B") for pitch class 0..11, or "--" if invalid.
  */
 const char *ps_note_name(int pc);
+
+/**
+ * @brief Computes crest-aware ambient breakdown (Rest) duration in seconds for a Layer D Loop swap.
+ */
+double ps_calc_loop_rest_sec(double swap_int_sec, double clip_dur_sec, float crest);
 
 #endif
