@@ -178,6 +178,61 @@ static const char *QSCAPES_CSS =
     "  background-color: alpha(#52a3a5, 0.24);"
     "  border-color: #3d898b;"
     "}"
+    "button.qs-toggle.qs-cycle {"
+    "  border-color: alpha(currentColor, 0.25);"
+    "  box-shadow: inset 0 0 0 1px alpha(currentColor, 0.08);"
+    "}"
+    "button.qs-toggle.qs-cycle.qs-active {"
+    "  border-color: alpha(#475569, 0.72);"
+    "  box-shadow: inset 0 0 0 1px alpha(#334155, 0.20);"
+    "}"
+    "button.qs-toggle.qs-cycle.qs-grp-motion.qs-active {"
+    "  border-color: #2b7bd6;"
+    "  box-shadow: inset 0 0 0 1px alpha(#1f66bd, 0.24);"
+    "}"
+    "button.qs-toggle.qs-cycle.qs-grp-motion.qs-motion-deep {"
+    "  border-color: #1f66bd;"
+    "  box-shadow: inset 0 0 0 1px alpha(#154b8f, 0.34);"
+    "}"
+    "button.qs-toggle.qs-cycle.qs-grp-motion.qs-drift-edge {"
+    "  border-color: #2264b8;"
+    "  box-shadow: inset 0 0 0 1px alpha(#154b8f, 0.38);"
+    "}"
+    "button.qs-toggle.qs-cycle.qs-grp-fx.qs-active {"
+    "  border-color: #7456c4;"
+    "  box-shadow: inset 0 0 0 1px alpha(#5c3fa8, 0.22);"
+    "}"
+    "button.qs-toggle.qs-cycle.qs-grp-fx.qs-fx-deep {"
+    "  border-color: #6242b8;"
+    "  box-shadow: inset 0 0 0 1px alpha(#472a94, 0.34);"
+    "}"
+    "button.qs-toggle.qs-cycle.qs-grp-key.qs-active {"
+    "  border-color: #c28528;"
+    "  box-shadow: inset 0 0 0 1px alpha(#9e6815, 0.22);"
+    "}"
+    "button.qs-toggle.qs-cycle.qs-lead {"
+    "  border-color: #b47418;"
+    "  box-shadow: inset 0 0 0 1px alpha(#8a5409, 0.34);"
+    "}"
+    "button.qs-toggle.qs-cycle.qs-grp-bed.qs-active {"
+    "  border-color: #3d898b;"
+    "  box-shadow: inset 0 0 0 1px alpha(#2a696b, 0.24);"
+    "}"
+    "button.qs-toggle.qs-cycle.qs-grp-bed.qs-rhythm-split {"
+    "  border-left: 3px solid alpha(#3d898b, 0.55);"
+    "  border-right: 3px solid alpha(#c28528, 0.55);"
+    "}"
+    "button.qs-toggle.qs-cycle.qs-grp-bed.qs-rhythm-split.qs-rhythm-dig {"
+    "  border-left: 3px solid #2a7b7d;"
+    "  border-right: 3px solid alpha(#c28528, 0.28);"
+    "}"
+    "button.qs-toggle.qs-cycle.qs-grp-bed.qs-rhythm-split.qs-rhythm-ana {"
+    "  background-color: alpha(#dda048, 0.24);"
+    "  border-color: #c28528;"
+    "  border-left: 3px solid alpha(#3d898b, 0.28);"
+    "  border-right: 3px solid #b47418;"
+    "  box-shadow: inset 0 0 0 1px alpha(#9e6815, 0.22);"
+    "}"
     "button.qs-toggle.qs-solo,"
     "button.qs-toggle.qs-solo:checked,"
     "button.qs-toggle.qs-solo:hover {"
@@ -300,10 +355,19 @@ static const char *QSCAPES_CSS =
     "button.qs-export:hover {"
     "  background-color: alpha(#3b8eea, 0.30);"
     "  border-color: #2b7bd6;"
+    "}"
+    "menubutton.qs-ref-a > button {"
+    "  background-image: none;"
+    "  min-width: 0;"
+    "  padding-left: 6px;"
+    "  padding-right: 6px;"
+    "}"
+    "menubutton.qs-ref-a.qs-active > button {"
+    "  background-color: alpha(#dda048, 0.22);"
+    "  border-color: #c28528;"
     "}";
 
 /** @brief Wraps a title in a high-contrast shaded card with role accent stripe. */
-// [FILE: main.c]
 GtkWidget *make_section_card(const char *title, const char *accent_css) {
     GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
     gtk_widget_add_css_class(card, "qs-card");
@@ -363,7 +427,7 @@ static int jack_open_client(LabApp *a) {
     }
     atomic_store_explicit(&a->jack_sr, (int)a->sample_rate, memory_order_relaxed);
     atomic_store_explicit(&a->jack_lost, 0, memory_order_relaxed);
-    fprintf(stderr, "[QScapes] v1.2 started (JACK sr=%.0f Hz, buf=%u frames)\n", a->sample_rate, (unsigned)jack_get_buffer_size(a->client));
+    fprintf(stderr, "[QScapes] v1.2.1 started (JACK sr=%.0f Hz, buf=%u frames)\n", a->sample_rate, (unsigned)jack_get_buffer_size(a->client));
     return 1;
 }
 
@@ -413,17 +477,19 @@ static void free_slider_bind(gpointer data, GClosure *closure) {
     g_free(data);
 }
 
-/** @brief Appends a labeled horizontal slider bound to an _Atomic float with optional tooltip on label and scale. */
-GtkWidget *add_slider_row(GtkWidget *grid, int row, const char *label, double lo, double hi, double step, double init_v, const char *fmt, float scale,
-                          _Atomic float *target, const char *tooltip) {
+static GtkWidget *add_slider_row_impl(GtkWidget *grid, int row, const char *label, int lbl_w, int box_gap, int val_w, double lo, double hi, double step,
+                                      double init_v, const char *fmt, float scale, _Atomic float *target, const char *tooltip) {
     GtkWidget *lbl = gtk_label_new(label);
+    if (lbl_w > 0) {
+        gtk_widget_set_size_request(lbl, lbl_w, -1);
+    }
     gtk_widget_set_halign(lbl, GTK_ALIGN_START);
     if (tooltip) {
         gtk_widget_set_tooltip_text(lbl, tooltip);
     }
     gtk_grid_attach(GTK_GRID(grid), lbl, 0, row, 1, 1);
 
-    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, box_gap);
     GtkWidget *sc = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, lo, hi, step);
     gtk_scale_set_draw_value(GTK_SCALE(sc), FALSE);
     gtk_range_set_value(GTK_RANGE(sc), init_v);
@@ -433,7 +499,7 @@ GtkWidget *add_slider_row(GtkWidget *grid, int row, const char *label, double lo
     }
 
     GtkWidget *vlbl = gtk_label_new("");
-    gtk_widget_set_size_request(vlbl, 64, -1);
+    gtk_widget_set_size_request(vlbl, val_w, -1);
     gtk_widget_set_halign(vlbl, GTK_ALIGN_END);
     char buf[32];
     snprintf(buf, sizeof(buf), fmt, (float)init_v * scale);
@@ -453,44 +519,57 @@ GtkWidget *add_slider_row(GtkWidget *grid, int row, const char *label, double lo
     return sc;
 }
 
+/** @brief Appends a labeled horizontal slider bound to an _Atomic float with optional tooltip on label and scale. */
+GtkWidget *add_slider_row(GtkWidget *grid, int row, const char *label, double lo, double hi, double step, double init_v, const char *fmt, float scale,
+                          _Atomic float *target, const char *tooltip) {
+    return add_slider_row_impl(grid, row, label, 0, 8, 64, lo, hi, step, init_v, fmt, scale, target, tooltip);
+}
+
 /** @brief Appends a compact horizontal slider row for 4-across mini-strips. */
 static GtkWidget *add_mini_slider_row(GtkWidget *grid, int row, const char *label, double lo, double hi, double step, double init_v, const char *fmt,
                                       float scale, _Atomic float *target, const char *tooltip) {
-    GtkWidget *lbl = gtk_label_new(label);
-    gtk_widget_set_size_request(lbl, 26, -1);
-    gtk_widget_set_halign(lbl, GTK_ALIGN_START);
-    if (tooltip) {
-        gtk_widget_set_tooltip_text(lbl, tooltip);
-    }
-    gtk_grid_attach(GTK_GRID(grid), lbl, 0, row, 1, 1);
+    return add_slider_row_impl(grid, row, label, 26, 4, 54, lo, hi, step, init_v, fmt, scale, target, tooltip);
+}
 
-    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
-    GtkWidget *sc = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, lo, hi, step);
+typedef struct {
+    _Atomic float *target;
+    GtkWidget *val_lbl;
+} BedSliderBind;
+
+static void on_bed_slider_changed(GtkRange *range, gpointer data) {
+    BedSliderBind *b = (BedSliderBind *)data;
+    double v = gtk_range_get_value(range);
+    atomic_store_explicit(b->target, (float)v, memory_order_relaxed);
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%.0f%%", v * 100.0);
+    gtk_label_set_text(GTK_LABEL(b->val_lbl), buf);
+}
+
+/** @brief Appends a compact label-free slider + tight percentage readout for Layer C beds. */
+static GtkWidget *add_bed_slider(GtkWidget *box, _Atomic float *target, const char *tooltip) {
+    GtkWidget *sc = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0.0, 1.0, 0.01);
     gtk_scale_set_draw_value(GTK_SCALE(sc), FALSE);
-    gtk_range_set_value(GTK_RANGE(sc), init_v);
     gtk_widget_set_hexpand(sc, TRUE);
-    if (tooltip) {
-        gtk_widget_set_tooltip_text(sc, tooltip);
-    }
+    gtk_widget_set_size_request(sc, 48, -1);
+    gtk_widget_set_tooltip_text(sc, tooltip);
 
-    GtkWidget *vlbl = gtk_label_new("");
-    gtk_widget_set_size_request(vlbl, 54, -1);
-    gtk_widget_set_halign(vlbl, GTK_ALIGN_END);
-    char buf[32];
-    snprintf(buf, sizeof(buf), fmt, (float)init_v * scale);
-    gtk_label_set_text(GTK_LABEL(vlbl), buf);
+    GtkWidget *val = gtk_label_new("35%");
+    gtk_label_set_width_chars(GTK_LABEL(val), 4);
+    gtk_label_set_xalign(GTK_LABEL(val), 1.0f);
 
-    SliderBind *b = (SliderBind *)g_malloc0(sizeof(SliderBind));
-    b->target_f = target;
-    b->val_label = vlbl;
-    b->fmt = fmt;
-    b->scale = scale;
-    g_object_set_data(G_OBJECT(sc), "qs-val-label", vlbl);
-    g_signal_connect_data(sc, "value-changed", G_CALLBACK(on_slider_changed), b, free_slider_bind, 0);
+    BedSliderBind *b = g_new(BedSliderBind, 1);
+    b->target = target;
+    b->val_lbl = val;
+    g_object_set_data_full(G_OBJECT(sc), "qs-bed-bind", b, g_free);
+    g_signal_connect(sc, "value-changed", G_CALLBACK(on_bed_slider_changed), b);
+    gtk_range_set_value(GTK_RANGE(sc), 0.35);
+    atomic_store_explicit(target, 0.35f, memory_order_relaxed);
 
-    gtk_box_append(GTK_BOX(box), sc);
-    gtk_box_append(GTK_BOX(box), vlbl);
-    gtk_grid_attach(GTK_GRID(grid), box, 1, row, 1, 1);
+    GtkWidget *sbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+    gtk_widget_set_hexpand(sbox, TRUE);
+    gtk_box_append(GTK_BOX(sbox), sc);
+    gtk_box_append(GTK_BOX(sbox), val);
+    gtk_box_append(GTK_BOX(box), sbox);
     return sc;
 }
 
@@ -539,6 +618,58 @@ static void on_mode_auto_toggled(GtkCheckButton *chk, gpointer data) {
     LabApp *a = (LabApp *)data;
     atomic_store_explicit(&a->p->mode_auto, gtk_check_button_get_active(chk) ? 1 : 0, memory_order_relaxed);
     a->mode_auto_sec = 0.0;
+}
+
+/** @brief Sets Concert Pitch Reference A (415.0 .. 466.0 Hz) and syncs the top-bar button and popover spinbutton. */
+void set_ref_a_hz(LabApp *a, double hz) {
+    if (!a || !a->p) {
+        return;
+    }
+    if (hz < 415.0) {
+        hz = 415.0;
+    } else if (hz > 466.0) {
+        hz = 466.0;
+    }
+    hz = floor(hz * 10.0 + 0.5) * 0.1;
+    atomic_store_explicit(&a->p->ref_a_hz, (float)hz, memory_order_relaxed);
+    if (a->ref_a_spin && fabs(gtk_spin_button_get_value(GTK_SPIN_BUTTON(a->ref_a_spin)) - hz) > 0.01) {
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(a->ref_a_spin), hz);
+    }
+    if (a->ref_a_btn) {
+        char lbl[24];
+        if (fabs(hz - round(hz)) < 0.05) {
+            snprintf(lbl, sizeof(lbl), "%.0f Hz", hz);
+        } else {
+            snprintf(lbl, sizeof(lbl), "%.1f Hz", hz);
+        }
+        gtk_menu_button_set_label(GTK_MENU_BUTTON(a->ref_a_btn), lbl);
+        if (fabs(hz - 440.0) >= 0.05) {
+            gtk_widget_add_css_class(a->ref_a_btn, "qs-active");
+        } else {
+            gtk_widget_remove_css_class(a->ref_a_btn, "qs-active");
+        }
+    }
+}
+
+static void on_ref_a_changed(GtkSpinButton *spin, gpointer data) {
+    set_ref_a_hz((LabApp *)data, gtk_spin_button_get_value(spin));
+}
+
+static void on_ref_a_preset_clicked(GtkButton *btn, gpointer data) {
+    int hz = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "qs-ref-hz"));
+    set_ref_a_hz((LabApp *)data, (double)hz);
+    GtkWidget *pop = GTK_WIDGET(g_object_get_data(G_OBJECT(btn), "qs-ref-pop"));
+    if (pop) {
+        gtk_popover_popdown(GTK_POPOVER(pop));
+    }
+}
+
+static void on_ref_a_rclick(GtkGestureClick *g, int n, double x, double y, gpointer data) {
+    (void)g;
+    (void)n;
+    (void)x;
+    (void)y;
+    set_ref_a_hz((LabApp *)data, 440.0);
 }
 
 static void on_modal_sieve_toggled(GtkToggleButton *btn, gpointer data) {
@@ -1077,9 +1208,6 @@ static void ui_stop_action(LabApp *a, int allow_in_place) {
         a->custom_swap_phase[s] = 0;
         a->last_cust_accent_done[s] = 0u;
     }
-    for (int v = 0; v < PS_MEL_VOICE_COUNT; v++) {
-        a->auto_mel_sec[v] = 0.0;
-    }
     for (int l = 0; l < PS_LAYER_COUNT; l++) {
         float t_lo = atomic_load_explicit(&a->p->layer[l].trim_start, memory_order_relaxed);
         a->layer_ui[l].vis_pos = t_lo;
@@ -1318,9 +1446,6 @@ static void on_export_save_finish(GObject *src, GAsyncResult *res, gpointer data
             job->cfg.custom_start_idx[s] = idx;
         }
     }
-    for (int v = 0; v < PS_MEL_VOICE_COUNT; v++) {
-        job->cfg.mel_roll[v] = a->mel_roll[v];
-    }
     g_free(path);
 
     atomic_store_explicit(&a->export_cancel, 0, memory_order_release);
@@ -1441,7 +1566,7 @@ static gboolean on_ui_tick(gpointer data) {
         int det_pc = atomic_load_explicit(&lp->ui_detected_pc, memory_order_relaxed);
         int klock = atomic_load_explicit(&lp->key_lock, memory_order_relaxed);
         int ds = (int)llround((double)atomic_load_explicit(&lp->ui_drift_semi, memory_order_relaxed));
-        int ps = (int)llround((double)atomic_load_explicit(&lp->pitch_semi, memory_order_relaxed));
+        int ps = (int)llround((double)ps_effective_layer_pitch(atomic_load_explicit(&lp->pitch_semi, memory_order_relaxed), klock));
         int ks = 0;
         if (loaded && det_pc >= 0 && klock) {
             ks = tgt - det_pc;
@@ -1452,23 +1577,36 @@ static gboolean on_ui_tick(gpointer data) {
                 ks += 12;
             }
         }
-        int tot = ks + ds + ps;
-        int eff_pc = (det_pc >= 0) ? (((det_pc + tot) % 12 + 12) % 12) : -1;
-        int sig = !loaded ? 0 : ((det_pc < 0 ? 1 : 2) << 20) | (((eff_pc + 1) & 0xF) << 12) | ((tot + 64) & 0xFF);
+        int base_shift = ks + ps;
+        int base_pc = (det_pc >= 0) ? (((det_pc + base_shift) % 12 + 12) % 12) : -1;
+        int drift_pc = (det_pc >= 0) ? (((det_pc + base_shift + ds) % 12 + 12) % 12) : -1;
+        int sig = !loaded ? 0 : ((1 << 20) | (((det_pc + 1) & 0xF) << 14) | (((base_shift + 32) & 0x3F) << 7) | ((ds + 32) & 0x3F));
 
         if (sig != lu->last_pitch_sig) {
             lu->last_pitch_sig = sig;
-            char buf[32];
+            char buf[40];
             if (!loaded) {
                 snprintf(buf, sizeof(buf), "--");
             } else if (det_pc < 0) {
-                if (tot != 0) {
-                    snprintf(buf, sizeof(buf), "At %+dst", tot);
+                if (base_shift != 0 && ds != 0) {
+                    snprintf(buf, sizeof(buf), "At %+d ~%+d", base_shift, ds);
+                } else if (ds != 0) {
+                    snprintf(buf, sizeof(buf), "At ~%+d", ds);
+                } else if (base_shift != 0) {
+                    snprintf(buf, sizeof(buf), "At %+dst", base_shift);
                 } else {
                     snprintf(buf, sizeof(buf), "Atonal");
                 }
+            } else if (ds != 0) {
+                if (base_shift != 0) {
+                    snprintf(buf, sizeof(buf), "%s → %s ~ %s (%+d)", ps_note_name(det_pc), ps_note_name(base_pc), ps_note_name(drift_pc), ds);
+                } else {
+                    snprintf(buf, sizeof(buf), "%s ~ %s (%+d)", ps_note_name(det_pc), ps_note_name(drift_pc), ds);
+                }
+            } else if (base_shift != 0) {
+                snprintf(buf, sizeof(buf), "%s → %s (%+d)", ps_note_name(det_pc), ps_note_name(base_pc), base_shift);
             } else {
-                snprintf(buf, sizeof(buf), "%s %+dst", ps_note_name(eff_pc), tot);
+                snprintf(buf, sizeof(buf), "%s", ps_note_name(det_pc));
             }
             gtk_label_set_text(GTK_LABEL(lu->drift_label), buf);
         }
@@ -1516,42 +1654,30 @@ static gboolean on_ui_tick(gpointer data) {
 
     int playing_tick = atomic_load_explicit(&a->p->playing, memory_order_relaxed);
     int rnd_tick = atomic_load_explicit(&a->p->randomize, memory_order_relaxed) ? 1 : 0;
-    int any_drift_tick = (atomic_load_explicit(&a->p->layer[PS_LAYER_A].ui_loaded, memory_order_relaxed) &&
-                          !atomic_load_explicit(&a->p->layer[PS_LAYER_A].mute, memory_order_relaxed) &&
-                          atomic_load_explicit(&a->p->layer[PS_LAYER_A].drift_on, memory_order_relaxed)) ||
-                         (atomic_load_explicit(&a->p->layer[PS_LAYER_B].ui_loaded, memory_order_relaxed) &&
-                          !atomic_load_explicit(&a->p->layer[PS_LAYER_B].mute, memory_order_relaxed) &&
-                          atomic_load_explicit(&a->p->layer[PS_LAYER_B].drift_on, memory_order_relaxed));
+    int any_drift_tick = ui_any_ab_drift(a);
 
     for (int v = 0; v < PS_MEL_VOICE_COUNT; v++) {
         int en = atomic_load_explicit(&a->p->mel_voice[v].enabled, memory_order_relaxed);
-        int drift_only = (atomic_load_explicit(&a->p->mel_voice[v].on_drift, memory_order_relaxed) && any_drift_tick) ? 1 : 0;
-        gboolean want_sens = !drift_only;
-        if (a->mel_spc_sc[v] && gtk_widget_get_sensitive(a->mel_spc_sc[v]) != want_sens) {
-            gtk_widget_set_sensitive(a->mel_spc_sc[v], want_sens);
-        }
-        if (drift_only) {
-            int dsig = (1 << 24);
-            if (a->last_mel_spc_sig[v] != dsig) {
-                a->last_mel_spc_sig[v] = dsig;
-                gtk_label_set_text(GTK_LABEL(a->mel_spc_lbl[v]), "Drift");
-            }
-        } else {
-            int spc = (int)llround((double)atomic_load_explicit(&a->p->mel_voice[v].spacing, memory_order_relaxed));
-            update_spacing_counter(a->mel_spc_lbl[v], playing_tick && en, rnd_tick, spc,
-                                   atomic_load_explicit(&a->p->mel_voice[v].ui_elapsed, memory_order_relaxed),
-                                   atomic_load_explicit(&a->p->mel_voice[v].ui_next, memory_order_relaxed), &a->last_mel_spc_sig[v]);
-        }
+        int spc = (int)llround((double)atomic_load_explicit(&a->p->mel_voice[v].spacing, memory_order_relaxed));
+        update_spacing_counter(a->mel_spc_lbl[v], playing_tick && en, rnd_tick, spc, atomic_load_explicit(&a->p->mel_voice[v].ui_elapsed, memory_order_relaxed),
+                               atomic_load_explicit(&a->p->mel_voice[v].ui_next, memory_order_relaxed), &a->last_mel_spc_sig[v]);
     }
 
     for (int s = 0; s < PS_CUSTOM_SLOTS; s++) {
         int cust_loaded = atomic_load_explicit(&a->p->custom[s].loaded, memory_order_relaxed);
+        int cust_det = atomic_load_explicit(&a->p->custom[s].detected_pc, memory_order_relaxed);
+        int cust_kl = atomic_load_explicit(&a->p->custom[s].key_lock, memory_order_relaxed) ? 1 : 0;
+        int ksig = !cust_loaded ? 0 : ((1 << 16) | (((cust_det + 1) & 0xF) << 8) | (cust_kl << 4) | (tgt & 0xF));
+        if (ksig != a->last_cust_key_sig[s]) {
+            a->last_cust_key_sig[s] = ksig;
+            update_custom_file_label(a, s);
+        }
         int cust_mute = atomic_load_explicit(&a->p->custom[s].mute, memory_order_relaxed);
         int cust_loop = atomic_load_explicit(&a->p->custom[s].loop, memory_order_relaxed);
         int cust_od = atomic_load_explicit(&a->p->custom[s].on_drift, memory_order_relaxed);
         int has_pool = (a->custom_pool[s] && a->custom_pool[s]->len > 1);
-        int drift_only = (!cust_loop && cust_od && any_drift_tick) ? 1 : 0;
-        gboolean want_sens = !drift_only;
+        int wait_ab = (!cust_loop && cust_od && !any_drift_tick) ? 1 : 0;
+        gboolean want_sens = !wait_ab;
         if (a->custom_spacing_sc[s] && gtk_widget_get_sensitive(a->custom_spacing_sc[s]) != want_sens) {
             gtk_widget_set_sensitive(a->custom_spacing_sc[s], want_sens);
         }
@@ -1560,12 +1686,28 @@ static gboolean on_ui_tick(gpointer data) {
             if (a->last_cust_spc_sig[s] != rest_sig) {
                 a->last_cust_spc_sig[s] = rest_sig;
                 gtk_label_set_text(GTK_LABEL(a->custom_spacing_lbl[s]), "Rest");
+                gtk_widget_set_tooltip_text(a->custom_spacing_lbl[s], NULL);
             }
-        } else if (drift_only) {
-            int dsig = (1 << 24);
+        } else if (wait_ab) {
+            int wsig = (1 << 27);
+            if (a->last_cust_spc_sig[s] != wsig) {
+                a->last_cust_spc_sig[s] = wsig;
+                gtk_label_set_text(GTK_LABEL(a->custom_spacing_lbl[s]), "Wait A/B");
+                gtk_widget_set_tooltip_text(a->custom_spacing_lbl[s], "Drift Sync is waiting — enable Drift on Layer A or Layer B to trigger");
+            }
+        } else if (!cust_loop && cust_od) {
+            int dl = (int)llround(a->custom_drift_len[s]);
+            int dsig = (1 << 24) | ((dl > 60 ? 61 : dl) & 0xFF);
             if (a->last_cust_spc_sig[s] != dsig) {
                 a->last_cust_spc_sig[s] = dsig;
-                gtk_label_set_text(GTK_LABEL(a->custom_spacing_lbl[s]), "Drift");
+                if (dl > 60) {
+                    gtk_label_set_text(GTK_LABEL(a->custom_spacing_lbl[s]), "Full");
+                } else {
+                    char buf[16];
+                    snprintf(buf, sizeof(buf), "%d s", dl);
+                    gtk_label_set_text(GTK_LABEL(a->custom_spacing_lbl[s]), buf);
+                }
+                gtk_widget_set_tooltip_text(a->custom_spacing_lbl[s], NULL);
             }
         } else if (cust_loop) {
             if (a->custom_swap_sec[s] > 240.0) {
@@ -1808,21 +1950,6 @@ static gboolean on_ui_tick(gpointer data) {
                     }
                 }
             }
-            static const double AUTO_MEL_INT[PS_MEL_VOICE_COUNT] = {105.0, 125.0, 135.0, 165.0};
-            for (int v = 0; v < PS_MEL_VOICE_COUNT; v++) {
-                if (a->mel_roll[v] && a->mel_mode[v] > 0) {
-                    a->auto_mel_sec[v] += tick_dt;
-                    if (a->auto_mel_sec[v] >= AUTO_MEL_INT[v]) {
-                        a->auto_mel_sec[v] = 0.0;
-                        int cur = a->mel_mode[v];
-                        int nxt = rnd ? (1 + g_random_int_range(0, 3)) : ((cur % 3) + 1);
-                        if (nxt == cur) {
-                            nxt = (cur % 3) + 1;
-                        }
-                        set_mel_mode(a, v, nxt);
-                    }
-                }
-            }
         }
     }
 
@@ -1938,6 +2065,56 @@ static gboolean on_ui_tick(gpointer data) {
         a->vis_beat = next_beat;
         gtk_widget_queue_draw(a->mood_cloud_area);
     }
+    if (a->cymbal_bpm_lbl) {
+        int on = (a->cymbal_mode > 0) ? 1 : 0;
+        int src = 0;
+        int ratio = 0;
+        double bpm = 0.0;
+        if (on) {
+            if (playing_tick) {
+                bpm = (double)atomic_load_explicit(&a->p->ui_cymbal_bpm, memory_order_relaxed);
+                src = atomic_load_explicit(&a->p->ui_cymbal_src, memory_order_relaxed);
+                ratio = atomic_load_explicit(&a->p->ui_cymbal_ratio, memory_order_relaxed);
+            } else {
+                double def_bpm = ui_rhythm_default_bpm(a->cymbal_mode);
+                bpm = def_bpm * pow(1.05, (double)a->cymbal_nudge);
+                if (bpm < 30.0) {
+                    bpm = 30.0;
+                } else if (bpm > 240.0) {
+                    bpm = 240.0;
+                }
+            }
+        }
+        int lit = (src == 1 || src == 2) ? (ratio != 0) : (a->cymbal_nudge != 0);
+        int ibpm = on ? (int)llround(bpm) : 0;
+        int sig = on | ((src & 3) << 1) | (((ratio + 1) & 3) << 3) | ((lit & 1) << 5) | ((ibpm & 0x3FF) << 6);
+        if (sig != a->last_cym_bpm_sig) {
+            a->last_cym_bpm_sig = sig;
+            char bbuf[28];
+            if (!on) {
+                snprintf(bbuf, sizeof(bbuf), "— BPM");
+            } else if (src == 1 || src == 2) {
+                if (ratio < 0) {
+                    snprintf(bbuf, sizeof(bbuf), "%d·D%d ½×", ibpm, src);
+                } else if (ratio > 0) {
+                    snprintf(bbuf, sizeof(bbuf), "%d·D%d 2×", ibpm, src);
+                } else {
+                    snprintf(bbuf, sizeof(bbuf), "%d·D%d", ibpm, src);
+                }
+            } else {
+                snprintf(bbuf, sizeof(bbuf), "%d BPM", ibpm);
+            }
+            gtk_label_set_text(GTK_LABEL(a->cymbal_bpm_lbl), bbuf);
+            gtk_widget_set_opacity(a->cymbal_bpm_lbl, on ? 0.90 : 0.45);
+            if (a->cymbal_nudge_rst) {
+                if (lit) {
+                    gtk_widget_add_css_class(a->cymbal_nudge_rst, "qs-active");
+                } else {
+                    gtk_widget_remove_css_class(a->cymbal_nudge_rst, "qs-active");
+                }
+            }
+        }
+    }
     if (a->window) {
         int compact = 0;
         GdkSurface *surf = gtk_native_get_surface(GTK_NATIVE(a->window));
@@ -1989,7 +2166,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
     a->window = gtk_application_window_new(gtk_app);
     gtk_widget_add_css_class(a->window, "qs-window");
     gtk_window_set_title(GTK_WINDOW(a->window), "QScapes — Unsaved Session");
-    gtk_window_set_default_size(GTK_WINDOW(a->window), 1040, -1); // QScapes main window width
+    gtk_window_set_default_size(GTK_WINDOW(a->window), 1080, -1); // QScapes main window width
     gtk_window_set_resizable(GTK_WINDOW(a->window), TRUE);
     g_signal_connect(a->window, "close-request", G_CALLBACK(on_window_close_request), a);
 
@@ -2056,9 +2233,9 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
     gtk_box_append(GTK_BOX(key_grp), a->key_auto_chk);
 
     GtkWidget *mode_grp = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
-    const char *modes[] = {"Natural Minor", "Major", "Dorian", "Lydian", "Phrygian", "Phrygian Dom (Arab)", "Harmonic Minor", NULL};
+    const char *modes[] = {"Natural Minor", "Major", "Dorian", "Lydian", "Phrygian", "Phrygian Dom", "Harmonic Minor", NULL};
     a->mode_drop = gtk_drop_down_new_from_strings(modes);
-    gtk_widget_set_size_request(a->mode_drop, 162, -1);
+    gtk_widget_set_size_request(a->mode_drop, 132, -1);
     gtk_drop_down_set_selected(GTK_DROP_DOWN(a->mode_drop), PS_SCALE_MINOR);
     gtk_widget_set_tooltip_text(a->mode_drop, "Active musical scale/mode driving Pitch Drift, Scale Filter, and Layer E notes");
     g_signal_connect(a->mode_drop, "notify::selected", G_CALLBACK(on_scale_mode_changed), a);
@@ -2069,11 +2246,55 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
     gtk_box_append(GTK_BOX(mode_grp), a->mode_drop);
     gtk_box_append(GTK_BOX(mode_grp), a->mode_auto_chk);
 
+    a->ref_a_btn = gtk_menu_button_new();
+    gtk_menu_button_set_label(GTK_MENU_BUTTON(a->ref_a_btn), "440 Hz");
+    gtk_menu_button_set_always_show_arrow(GTK_MENU_BUTTON(a->ref_a_btn), FALSE);
+    gtk_widget_add_css_class(a->ref_a_btn, "qs-ref-a");
+    gtk_widget_set_size_request(a->ref_a_btn, 72, -1);
+    gtk_widget_set_tooltip_text(a->ref_a_btn,
+                                "Concert pitch reference A4 for Layer E voices, Scale Filter & key detection (saved per session)  ·  Right-click: 440 Hz");
+    attach_rclick_off(a->ref_a_btn, G_CALLBACK(on_ref_a_rclick), a);
+
+    GtkWidget *ref_pop = gtk_popover_new();
+    GtkWidget *ref_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_set_margin_top(ref_box, 6);
+    gtk_widget_set_margin_bottom(ref_box, 6);
+    gtk_widget_set_margin_start(ref_box, 8);
+    gtk_widget_set_margin_end(ref_box, 8);
+
+    GtkWidget *ref_hdr = gtk_label_new("Reference A (Hz)");
+    gtk_widget_add_css_class(ref_hdr, "qs-title");
+    gtk_widget_set_halign(ref_hdr, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(ref_box), ref_hdr);
+
+    a->ref_a_spin = gtk_spin_button_new_with_range(415.0, 466.0, 0.1);
+    gtk_spin_button_set_digits(GTK_SPIN_BUTTON(a->ref_a_spin), 1);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(a->ref_a_spin), 440.0);
+    g_signal_connect(a->ref_a_spin, "value-changed", G_CALLBACK(on_ref_a_changed), a);
+    gtk_box_append(GTK_BOX(ref_box), a->ref_a_spin);
+
+    GtkWidget *ref_prow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_box_set_homogeneous(GTK_BOX(ref_prow), TRUE);
+    static const int REF_PRESETS[3] = {432, 440, 444};
+    for (int i = 0; i < 3; i++) {
+        char plbl[16];
+        snprintf(plbl, sizeof(plbl), "%d", REF_PRESETS[i]);
+        GtkWidget *pbtn = gtk_button_new_with_label(plbl);
+        gtk_widget_add_css_class(pbtn, "qs-mini");
+        g_object_set_data(G_OBJECT(pbtn), "qs-ref-hz", GINT_TO_POINTER(REF_PRESETS[i]));
+        g_object_set_data(G_OBJECT(pbtn), "qs-ref-pop", ref_pop);
+        g_signal_connect(pbtn, "clicked", G_CALLBACK(on_ref_a_preset_clicked), a);
+        gtk_box_append(GTK_BOX(ref_prow), pbtn);
+    }
+    gtk_box_append(GTK_BOX(ref_box), ref_prow);
+    gtk_popover_set_child(GTK_POPOVER(ref_pop), ref_box);
+    gtk_menu_button_set_popover(GTK_MENU_BUTTON(a->ref_a_btn), ref_pop);
+
     a->time_label = gtk_label_new("00:00");
     gtk_widget_add_css_class(a->time_label, "qs-time-lbl");
-    gtk_widget_set_size_request(a->time_label, 62, -1);
+    gtk_widget_set_size_request(a->time_label, 52, -1);
     gtk_label_set_xalign(GTK_LABEL(a->time_label), 1.0f);
-    gtk_widget_set_margin_start(a->time_label, 4);
+    gtk_widget_set_margin_start(a->time_label, 0);
     gtk_widget_set_margin_end(a->time_label, 4);
     gtk_widget_set_tooltip_text(a->time_label, "Elapsed playback time (switches to live recording elapsed / total while recording)");
     a->last_time_sig = -1;
@@ -2089,6 +2310,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
     gtk_box_append(GTK_BOX(trow), sess_nav);
     gtk_box_append(GTK_BOX(trow), key_grp);
     gtk_box_append(GTK_BOX(trow), mode_grp);
+    gtk_box_append(GTK_BOX(trow), a->ref_a_btn);
     gtk_box_append(GTK_BOX(trow), a->time_label);
     gtk_box_append(GTK_BOX(trow), a->meter_area);
     gtk_box_append(GTK_BOX(root), trow);
@@ -2112,62 +2334,127 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
     gtk_box_append(GTK_BOX(deck), lrow);
 
     /* Section 3: Layer C — Atmospheric Beds (Unstretched) */
-    /* Section 3: Layer C — Atmospheric Beds (Unstretched) */
-    GtkWidget *ccard = make_section_card("Layer C — Atmospheric Beds (Unstretched)", "qs-sec-c");
-    GtkWidget *beds_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
-    gtk_box_set_homogeneous(GTK_BOX(beds_row), TRUE);
+    GtkWidget *ccard = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_widget_add_css_class(ccard, "qs-card");
+    gtk_widget_add_css_class(ccard, "qs-sec-c");
 
-    GtkWidget *rain_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    a->rain_btn = gtk_button_new_with_label("Soft Rain");
-    gtk_widget_add_css_class(a->rain_btn, "qs-toggle");
-    gtk_widget_add_css_class(a->rain_btn, "qs-grp-bed");
-    gtk_widget_set_size_request(a->rain_btn, 108, -1);
-    gtk_widget_set_tooltip_text(a->rain_btn, "Click to cycle: Rain 1 (Drizzle) / Rain 2 (Roof) / Off  ·  Right-click: Off");
-    g_signal_connect(a->rain_btn, "clicked", G_CALLBACK(on_rain_clicked), a);
-    attach_rclick_off(a->rain_btn, G_CALLBACK(on_rain_rclick), a);
-    GtkWidget *rain_grid = gtk_grid_new();
-    gtk_grid_set_column_spacing(GTK_GRID(rain_grid), 8);
-    gtk_widget_set_hexpand(rain_grid, TRUE);
-    a->rain_sc = add_slider_row(rain_grid, 0, "Level", 0.0, 1.0, 0.01, 0.35, "%.0f%%", 100.0f, &a->p->rain_level, "Volume of the Soft Rain atmospheric bed");
-    gtk_box_append(GTK_BOX(rain_box), a->rain_btn);
-    gtk_box_append(GTK_BOX(rain_box), rain_grid);
+    GtkWidget *cgrid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(cgrid), 4);
+    gtk_grid_set_column_spacing(GTK_GRID(cgrid), 6);
 
-    GtkWidget *waves_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    a->waves_btn = gtk_button_new_with_label("Ocean Waves");
-    gtk_widget_add_css_class(a->waves_btn, "qs-toggle");
-    gtk_widget_add_css_class(a->waves_btn, "qs-grp-bed");
-    gtk_widget_set_size_request(a->waves_btn, 108, -1);
-    gtk_widget_set_tooltip_text(a->waves_btn, "Click to cycle: Waves 1 (Surf) / Waves 2 (Deep Swell) / Off  ·  Right-click: Off");
-    g_signal_connect(a->waves_btn, "clicked", G_CALLBACK(on_waves_clicked), a);
-    attach_rclick_off(a->waves_btn, G_CALLBACK(on_waves_rclick), a);
-    GtkWidget *waves_grid = gtk_grid_new();
-    gtk_grid_set_column_spacing(GTK_GRID(waves_grid), 8);
-    gtk_widget_set_hexpand(waves_grid, TRUE);
-    a->waves_sc = add_slider_row(waves_grid, 0, "Level", 0.0, 1.0, 0.01, 0.35, "%.0f%%", 100.0f, &a->p->waves_level,
-                                 "Volume of the Ocean Waves atmospheric bed");
-    gtk_box_append(GTK_BOX(waves_box), a->waves_btn);
-    gtk_box_append(GTK_BOX(waves_box), waves_grid);
+    GtkWidget *chdr = gtk_label_new("Layer C — Atmospheric Beds (Unstretched)");
+    gtk_widget_add_css_class(chdr, "qs-title");
+    gtk_widget_set_halign(chdr, GTK_ALIGN_START);
+    gtk_grid_attach(GTK_GRID(cgrid), chdr, 0, 0, 3, 1);
 
-    GtkWidget *creek_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    a->creek_btn = gtk_button_new_with_label("Running Creek");
-    gtk_widget_add_css_class(a->creek_btn, "qs-toggle");
-    gtk_widget_add_css_class(a->creek_btn, "qs-grp-bed");
-    gtk_widget_set_size_request(a->creek_btn, 114, -1);
-    gtk_widget_set_tooltip_text(a->creek_btn, "Click to cycle: Creek 1 (Forest) / Creek 2 (Mountain Brook) / Off  ·  Right-click: Off");
-    g_signal_connect(a->creek_btn, "clicked", G_CALLBACK(on_creek_clicked), a);
-    attach_rclick_off(a->creek_btn, G_CALLBACK(on_creek_rclick), a);
-    GtkWidget *creek_grid = gtk_grid_new();
-    gtk_grid_set_column_spacing(GTK_GRID(creek_grid), 8);
-    gtk_widget_set_hexpand(creek_grid, TRUE);
-    a->creek_sc = add_slider_row(creek_grid, 0, "Level", 0.0, 1.0, 0.01, 0.35, "%.0f%%", 100.0f, &a->p->creek_level,
-                                 "Volume of the Running Creek atmospheric bed");
-    gtk_box_append(GTK_BOX(creek_box), a->creek_btn);
-    gtk_box_append(GTK_BOX(creek_box), creek_grid);
+    a->cymbal_bank_lbl = gtk_label_new("—");
+    gtk_widget_set_size_request(a->cymbal_bank_lbl, 88, -1);
+    gtk_widget_set_halign(a->cymbal_bank_lbl, GTK_ALIGN_START);
+    gtk_widget_set_valign(a->cymbal_bank_lbl, GTK_ALIGN_CENTER);
+    gtk_label_set_xalign(GTK_LABEL(a->cymbal_bank_lbl), 0.5f);
+    gtk_widget_set_opacity(a->cymbal_bank_lbl, 0.45);
+    gtk_widget_set_tooltip_text(a->cymbal_bank_lbl, "Active Rhythm bank and slot position (Dig = Digital 1–5, Ana = Analog 1–5)");
+    gtk_grid_attach(GTK_GRID(cgrid), a->cymbal_bank_lbl, 3, 0, 1, 1);
 
-    gtk_box_append(GTK_BOX(beds_row), rain_box);
-    gtk_box_append(GTK_BOX(beds_row), waves_box);
-    gtk_box_append(GTK_BOX(beds_row), creek_box);
-    gtk_box_append(GTK_BOX(ccard), beds_row);
+    a->cymbal_bpm_lbl = gtk_label_new("— BPM");
+    gtk_label_set_width_chars(GTK_LABEL(a->cymbal_bpm_lbl), 9);
+    gtk_widget_set_halign(a->cymbal_bpm_lbl, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(a->cymbal_bpm_lbl, GTK_ALIGN_CENTER);
+    gtk_widget_set_opacity(a->cymbal_bpm_lbl, 0.45);
+    gtk_widget_set_tooltip_text(a->cymbal_bpm_lbl, "Active Rhythm tempo (·D1/·D2 = locked to Layer D loop; ½× / 2× = active synced ratio)");
+    gtk_grid_attach(GTK_GRID(cgrid), a->cymbal_bpm_lbl, 4, 0, 1, 1);
+    a->last_cym_bpm_sig = -1;
+    a->cymbal_click_dir = 0;
+
+    static const char *const BED_NAMES[4] = {"Rain", "Waves", "Creek", "Rhythm"};
+    static const int BED_WIDTHS[4] = {68, 72, 72, 88};
+    static const char *const BED_BTN_TIPS[4] = {
+        "Click to cycle: Rain 1 (Drizzle) / Rain 2 (Roof) / Off  ·  Right-click: Off",
+        "Click to cycle: Waves 1 (Surf) / Waves 2 (Deep Swell) / Off  ·  Right-click: Off",
+        "Click to cycle: Creek 1 (Forest) / Creek 2 (Mountain Brook) / Off  ·  Right-click: Off",
+        ("Click left half (Digital): Ride / Hi-Hat / Shaker / Groove / Pulse / Off  ·  Click right half (Analog): Tribal / Space / Jazz / Swing / Brushes / "
+         "Off  ·  Right-click: Off")};
+    static const char *const BED_SLIDER_TIPS[4] = {"Volume of the Rain atmospheric bed", "Volume of the Waves atmospheric bed",
+                                                   "Volume of the Creek atmospheric bed", "Volume of the tempo-synced Rhythm bed"};
+    GtkWidget **bed_btns[4] = {&a->rain_btn, &a->waves_btn, &a->creek_btn, &a->cymbal_btn};
+    GtkWidget **bed_scs[4] = {&a->rain_sc, &a->waves_sc, &a->creek_sc, &a->cymbal_sc};
+    _Atomic float *bed_lvls[4] = {&a->p->rain_level, &a->p->waves_level, &a->p->creek_level, &a->p->cymbal_level};
+
+    for (int b = 0; b < 4; b++) {
+        GtkWidget *btn = gtk_button_new_with_label(BED_NAMES[b]);
+        gtk_widget_add_css_class(btn, "qs-toggle");
+        gtk_widget_add_css_class(btn, "qs-grp-bed");
+        gtk_widget_add_css_class(btn, "qs-cycle");
+        gtk_widget_set_size_request(btn, BED_WIDTHS[b], -1);
+        gtk_widget_set_tooltip_text(btn, BED_BTN_TIPS[b]);
+        if (b == 3) {
+            gtk_widget_add_css_class(btn, "qs-rhythm-split");
+            GtkGesture *lclick = gtk_gesture_click_new();
+            gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(lclick), GDK_BUTTON_PRIMARY);
+            gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(lclick), GTK_PHASE_CAPTURE);
+            g_signal_connect(lclick, "pressed", G_CALLBACK(on_cymbal_btn_pressed), a);
+            gtk_widget_add_controller(btn, GTK_EVENT_CONTROLLER(lclick));
+        }
+        g_signal_connect(btn, "clicked", G_CALLBACK(on_bed_clicked), a);
+        attach_rclick_off(btn, G_CALLBACK(on_bed_rclick), a);
+        *bed_btns[b] = btn;
+
+        if (b < 3) {
+            GtkWidget *bbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+            gtk_widget_set_hexpand(bbox, TRUE);
+            gtk_widget_set_margin_end(bbox, 4);
+            gtk_box_append(GTK_BOX(bbox), btn);
+            *bed_scs[b] = add_bed_slider(bbox, bed_lvls[b], BED_SLIDER_TIPS[b]);
+            gtk_grid_attach(GTK_GRID(cgrid), bbox, b, 1, 1, 1);
+        } else {
+            GtkWidget *rctrl = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+            gtk_box_append(GTK_BOX(rctrl), btn);
+
+            a->cymbal_sync_btn = gtk_button_new_with_label("Auto");
+            gtk_widget_add_css_class(a->cymbal_sync_btn, "qs-toggle");
+            gtk_widget_add_css_class(a->cymbal_sync_btn, "qs-grp-bed");
+            gtk_widget_add_css_class(a->cymbal_sync_btn, "qs-mini");
+            gtk_widget_set_size_request(a->cymbal_sync_btn, 46, -1);
+            gtk_widget_set_tooltip_text(a->cymbal_sync_btn,
+                                        "Rhythm tempo sync: Auto (D1/D2 loops) / D1 / D2 / Free (own steady internal tempo, 5% < > nudge)  ·  "
+                                        "Right-click: Auto");
+            g_signal_connect(a->cymbal_sync_btn, "clicked", G_CALLBACK(on_cymbal_sync_clicked), a);
+            attach_rclick_off(a->cymbal_sync_btn, G_CALLBACK(on_cymbal_sync_rclick), a);
+            gtk_box_append(GTK_BOX(rctrl), a->cymbal_sync_btn);
+            gtk_grid_attach(GTK_GRID(cgrid), rctrl, 3, 1, 1, 1);
+
+            GtkWidget *nbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+            GtkWidget *ndec = gtk_button_new_with_label("<");
+            gtk_widget_add_css_class(ndec, "qs-mini");
+            gtk_widget_add_css_class(ndec, "qs-mini");
+            gtk_widget_set_tooltip_text(ndec, "Nudge Rhythm tempo slower (-5%, or ½× when synced to Layer D)");
+            g_signal_connect(ndec, "clicked", G_CALLBACK(on_cymbal_nudge_dec_clicked), a);
+
+            a->cymbal_nudge_rst = gtk_button_new_with_label("|");
+            gtk_widget_add_css_class(a->cymbal_nudge_rst, "qs-toggle");
+            gtk_widget_add_css_class(a->cymbal_nudge_rst, "qs-grp-bed");
+            gtk_widget_add_css_class(a->cymbal_nudge_rst, "qs-mini");
+            gtk_widget_set_tooltip_text(a->cymbal_nudge_rst, "Reset Rhythm tempo nudge to default");
+            g_signal_connect(a->cymbal_nudge_rst, "clicked", G_CALLBACK(on_cymbal_nudge_rst_clicked), a);
+
+            GtkWidget *ninc = gtk_button_new_with_label(">");
+            gtk_widget_add_css_class(ninc, "qs-mini");
+            gtk_widget_set_tooltip_text(ninc, "Nudge Rhythm tempo faster (+5%, or 2× when synced to Layer D)");
+            g_signal_connect(ninc, "clicked", G_CALLBACK(on_cymbal_nudge_inc_clicked), a);
+
+            gtk_box_append(GTK_BOX(nbox), ndec);
+            gtk_box_append(GTK_BOX(nbox), a->cymbal_nudge_rst);
+            gtk_box_append(GTK_BOX(nbox), ninc);
+            gtk_grid_attach(GTK_GRID(cgrid), nbox, 4, 1, 1, 1);
+
+            GtkWidget *rbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+            gtk_widget_set_hexpand(rbox, TRUE);
+            *bed_scs[b] = add_bed_slider(rbox, bed_lvls[b], BED_SLIDER_TIPS[b]);
+            gtk_grid_attach(GTK_GRID(cgrid), rbox, 5, 1, 1, 1);
+        }
+    }
+
+    gtk_box_append(GTK_BOX(ccard), cgrid);
     gtk_box_append(GTK_BOX(deck), ccard);
 
     GtkWidget *dcard = make_section_card("Layers D & E — Custom Samples (D1/D2) & Built-in Accents (E1–E4)", "qs-sec-d");
@@ -2188,6 +2475,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
     GtkWidget *mel_strips = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_box_set_homogeneous(GTK_BOX(mel_strips), TRUE);
     gtk_widget_set_hexpand(mel_strips, TRUE);
+    GtkSizeGroup *de_right_sg = gtk_size_group_new(GTK_SIZE_GROUP_HORIZONTAL);
 
     for (int v = 0; v < PS_MEL_VOICE_COUNT; v++) {
         GtkWidget *strip = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
@@ -2196,6 +2484,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
         GtkWidget *r1 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
         a->mel_en_btn[v] = gtk_button_new_with_label(MEL_LABELS[v]);
         gtk_widget_add_css_class(a->mel_en_btn[v], "qs-toggle");
+        gtk_widget_add_css_class(a->mel_en_btn[v], "qs-cycle");
         gtk_widget_set_hexpand(a->mel_en_btn[v], TRUE);
         gtk_widget_set_tooltip_text(a->mel_en_btn[v], MEL_TIPS[v]);
         g_signal_connect(a->mel_en_btn[v], "clicked", G_CALLBACK(on_mel_en_clicked), a);
@@ -2204,6 +2493,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
         a->mel_test_btn[v] = gtk_button_new_with_label("♪ Test");
         gtk_widget_set_tooltip_text(a->mel_test_btn[v], "Trigger this voice immediately to calibrate level");
         g_signal_connect(a->mel_test_btn[v], "clicked", G_CALLBACK(on_mel_test_clicked), a);
+        gtk_size_group_add_widget(de_right_sg, a->mel_test_btn[v]);
 
         gtk_box_append(GTK_BOX(r1), a->mel_en_btn[v]);
         gtk_box_append(GTK_BOX(r1), a->mel_test_btn[v]);
@@ -2213,6 +2503,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
         a->mel_fx_btn[v] = gtk_button_new_with_label("FX");
         gtk_widget_add_css_class(a->mel_fx_btn[v], "qs-toggle");
         gtk_widget_add_css_class(a->mel_fx_btn[v], "qs-grp-fx");
+        gtk_widget_add_css_class(a->mel_fx_btn[v], "qs-cycle");
         gtk_widget_add_css_class(a->mel_fx_btn[v], "qs-mini");
         gtk_widget_set_hexpand(a->mel_fx_btn[v], TRUE);
         gtk_widget_set_tooltip_text(a->mel_fx_btn[v],
@@ -2220,22 +2511,6 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
         g_signal_connect(a->mel_fx_btn[v], "clicked", G_CALLBACK(on_mel_fx_clicked), a);
         attach_rclick_off(a->mel_fx_btn[v], G_CALLBACK(on_mel_fx_rclick), a);
         set_mel_fx_mode(a, v, 1);
-
-        a->mel_od_btn[v] = gtk_toggle_button_new_with_label("Drift");
-        gtk_widget_add_css_class(a->mel_od_btn[v], "qs-toggle");
-        gtk_widget_add_css_class(a->mel_od_btn[v], "qs-grp-motion");
-        gtk_widget_add_css_class(a->mel_od_btn[v], "qs-mini");
-        gtk_widget_set_hexpand(a->mel_od_btn[v], TRUE);
-        gtk_widget_set_tooltip_text(a->mel_od_btn[v], "Trigger this voice on Layer A/B pitch-drift shifts");
-        g_signal_connect(a->mel_od_btn[v], "toggled", G_CALLBACK(on_mel_ondrift_toggled), a);
-
-        a->mel_roll_btn[v] = gtk_toggle_button_new_with_label("Auto");
-        gtk_widget_add_css_class(a->mel_roll_btn[v], "qs-toggle");
-        gtk_widget_add_css_class(a->mel_roll_btn[v], "qs-grp-motion");
-        gtk_widget_add_css_class(a->mel_roll_btn[v], "qs-mini");
-        gtk_widget_set_hexpand(a->mel_roll_btn[v], TRUE);
-        gtk_widget_set_tooltip_text(a->mel_roll_btn[v], "Auto-rotate this voice through variants 1-3 while playing (random if Randomize is on)");
-        g_signal_connect(a->mel_roll_btn[v], "toggled", G_CALLBACK(on_mel_roll_toggled), a);
 
         a->mel_rep_drop[v] = gtk_drop_down_new_from_strings(c_reps);
         gtk_drop_down_set_selected(GTK_DROP_DOWN(a->mel_rep_drop[v]), 0);
@@ -2246,10 +2521,9 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
             gtk_widget_set_tooltip_text(a->mel_rep_drop[v], "Number of decaying strikes per trigger");
         }
         g_signal_connect(a->mel_rep_drop[v], "notify::selected", G_CALLBACK(on_mel_repeats_changed), a);
+        gtk_size_group_add_widget(de_right_sg, a->mel_rep_drop[v]);
 
         gtk_box_append(GTK_BOX(r2), a->mel_fx_btn[v]);
-        gtk_box_append(GTK_BOX(r2), a->mel_od_btn[v]);
-        gtk_box_append(GTK_BOX(r2), a->mel_roll_btn[v]);
         gtk_box_append(GTK_BOX(r2), a->mel_rep_drop[v]);
         gtk_box_append(GTK_BOX(strip), r2);
 
@@ -2306,6 +2580,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
         a->custom_test_btn[s] = gtk_button_new_with_label("♪ Test");
         gtk_widget_set_tooltip_text(a->custom_test_btn[s], "Trigger loaded custom sample immediately to calibrate level (Accent mode)");
         g_signal_connect(a->custom_test_btn[s], "clicked", G_CALLBACK(on_custom_test_clicked), a);
+        gtk_size_group_add_widget(de_right_sg, a->custom_test_btn[s]);
 
         gtk_box_append(GTK_BOX(r1), a->custom_load_btn[s]);
         gtk_box_append(GTK_BOX(r1), a->custom_prev_btn[s]);
@@ -2314,7 +2589,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
         gtk_box_append(GTK_BOX(r1), a->custom_test_btn[s]);
         gtk_box_append(GTK_BOX(pane), r1);
 
-        GtkWidget *r2 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
+        GtkWidget *r2 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
         GtkWidget *d_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
         gtk_box_set_homogeneous(GTK_BOX(d_btns), TRUE);
         gtk_widget_set_hexpand(d_btns, TRUE);
@@ -2329,6 +2604,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
         a->custom_kl_btn[s] = gtk_button_new_with_label("Key");
         gtk_widget_add_css_class(a->custom_kl_btn[s], "qs-toggle");
         gtk_widget_add_css_class(a->custom_kl_btn[s], "qs-grp-key");
+        gtk_widget_add_css_class(a->custom_kl_btn[s], "qs-cycle");
         gtk_widget_add_css_class(a->custom_kl_btn[s], "qs-mini");
         gtk_widget_set_tooltip_text(
             a->custom_kl_btn[s], "Click to cycle: Off / Key (follow Target Key) / Lead (pitched clips >= 3 s drive Target Key unshifted)  ·  Right-click: Off");
@@ -2339,6 +2615,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
         a->custom_fx_btn[s] = gtk_button_new_with_label("FX");
         gtk_widget_add_css_class(a->custom_fx_btn[s], "qs-toggle");
         gtk_widget_add_css_class(a->custom_fx_btn[s], "qs-grp-fx");
+        gtk_widget_add_css_class(a->custom_fx_btn[s], "qs-cycle");
         gtk_widget_add_css_class(a->custom_fx_btn[s], "qs-mini");
         gtk_widget_set_tooltip_text(a->custom_fx_btn[s],
                                     "Click to cycle: Off (dry) / Rev (subtle Hall Reverb glue) / R+D (Hall Reverb + Ping-Pong Delay)  ·  Right-click: Off");
@@ -2354,33 +2631,28 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
                                     "Mid-Side stereo expander (keeps bass mono below ~130 Hz while widening highs to leave a center pocket for guitar)");
         g_signal_connect(a->custom_wide_btn[s], "toggled", G_CALLBACK(on_custom_wide_toggled), a);
 
-        a->custom_ondrift_btn[s] = gtk_toggle_button_new_with_label("Drift");
-        gtk_widget_add_css_class(a->custom_ondrift_btn[s], "qs-toggle");
-        gtk_widget_add_css_class(a->custom_ondrift_btn[s], "qs-grp-motion");
-        gtk_widget_add_css_class(a->custom_ondrift_btn[s], "qs-mini");
-        gtk_widget_set_tooltip_text(a->custom_ondrift_btn[s],
-                                    "Trigger One-Shot at Layer A/B Drift Midpoint (mutually exclusive with Loop; disables Spc while A/B Drift is active)");
-        g_signal_connect(a->custom_ondrift_btn[s], "toggled", G_CALLBACK(on_custom_ondrift_toggled), a);
-
-        a->custom_loop_btn[s] = gtk_toggle_button_new_with_label("Loop");
+        a->custom_loop_btn[s] = gtk_button_new_with_label("Loop/Sync");
         gtk_widget_add_css_class(a->custom_loop_btn[s], "qs-toggle");
         gtk_widget_add_css_class(a->custom_loop_btn[s], "qs-grp-motion");
+        gtk_widget_add_css_class(a->custom_loop_btn[s], "qs-cycle");
         gtk_widget_add_css_class(a->custom_loop_btn[s], "qs-mini");
-        gtk_widget_set_tooltip_text(a->custom_loop_btn[s],
-                                    "Continuous crossfaded loop (mutually exclusive with Drift); spaced One-Shot Accent (capped at 12 s) when off");
-        g_signal_connect(a->custom_loop_btn[s], "toggled", G_CALLBACK(on_custom_loop_toggled), a);
+        gtk_widget_set_tooltip_text(a->custom_loop_btn[s], "Click to cycle: Off (spaced One-Shot) / Loop (continuous crossfade) / Drift Sync (syncs One-Shot "
+                                                           "triggers to Layer A/B Drift midpoint)  ·  Right-click: Off");
+        g_signal_connect(a->custom_loop_btn[s], "clicked", G_CALLBACK(on_custom_loop_clicked), a);
+        attach_rclick_off(a->custom_loop_btn[s], G_CALLBACK(on_custom_loop_rclick), a);
+        set_custom_loop_mode(a, s, 0);
 
         a->custom_rep_drop[s] = gtk_drop_down_new_from_strings(c_reps);
         gtk_widget_add_css_class(a->custom_rep_drop[s], "qs-mini");
         gtk_drop_down_set_selected(GTK_DROP_DOWN(a->custom_rep_drop[s]), 0);
         gtk_widget_set_tooltip_text(a->custom_rep_drop[s], "Number of decaying plays per trigger (Accent mode)");
         g_signal_connect(a->custom_rep_drop[s], "notify::selected", G_CALLBACK(on_custom_repeats_changed), a);
+        gtk_size_group_add_widget(de_right_sg, a->custom_rep_drop[s]);
 
         gtk_box_append(GTK_BOX(d_btns), a->custom_mute_btn[s]);
         gtk_box_append(GTK_BOX(d_btns), a->custom_kl_btn[s]);
         gtk_box_append(GTK_BOX(d_btns), a->custom_fx_btn[s]);
         gtk_box_append(GTK_BOX(d_btns), a->custom_wide_btn[s]);
-        gtk_box_append(GTK_BOX(d_btns), a->custom_ondrift_btn[s]);
         gtk_box_append(GTK_BOX(d_btns), a->custom_loop_btn[s]);
         gtk_box_append(GTK_BOX(r2), d_btns);
         gtk_box_append(GTK_BOX(r2), a->custom_rep_drop[s]);
@@ -2397,6 +2669,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
         gtk_grid_set_column_spacing(GTK_GRID(cus_g2), 4);
         a->custom_accent_spc[s] = 22.0;
         a->custom_swap_sec[s] = 60.0;
+        a->custom_drift_len[s] = 61.0;
         a->custom_spc_title[s] = gtk_label_new("Spc");
         gtk_widget_set_size_request(a->custom_spc_title[s], 34, -1);
         gtk_widget_set_halign(a->custom_spc_title[s], GTK_ALIGN_START);
@@ -2416,6 +2689,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
         gtk_box_append(GTK_BOX(spc_box), a->custom_spacing_lbl[s]);
         gtk_grid_attach(GTK_GRID(cus_g2), spc_box, 1, 0, 1, 1);
         a->last_cust_spc_sig[s] = -1;
+        a->last_cust_key_sig[s] = -1;
         sync_custom_timing_ui(a, s);
 
         gtk_box_append(GTK_BOX(cus_sl), cus_g1);
@@ -2424,6 +2698,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
 
         gtk_box_append(GTK_BOX(cus_panes), pane);
     }
+    g_object_unref(de_right_sg);
     gtk_grid_attach(GTK_GRID(dgrid), cus_panes, 0, 0, 7, 2);
 
     GtkWidget *d_bot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
@@ -2470,10 +2745,10 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
     a->rnd_btn = gtk_button_new_with_label("Randomize");
     gtk_widget_add_css_class(a->rnd_btn, "qs-toggle");
     gtk_widget_add_css_class(a->rnd_btn, "qs-grp-motion");
+    gtk_widget_add_css_class(a->rnd_btn, "qs-cycle");
     gtk_widget_set_hexpand(a->rnd_btn, TRUE);
     gtk_widget_set_tooltip_text(
-        a->rnd_btn,
-        "Click to cycle: Off / Randomize (drift, swells, accent timing) / Rnd + List (+ shuffle Layer D playlists)  ·  Right-click: Off");
+        a->rnd_btn, "Click to cycle: Off / Randomize (drift, swells, accent timing) / Rnd + List (+ shuffle Layer D playlists)  ·  Right-click: Off");
     g_signal_connect(a->rnd_btn, "clicked", G_CALLBACK(on_randomize_clicked), a);
     attach_rclick_off(a->rnd_btn, G_CALLBACK(on_randomize_rclick), a);
 
@@ -2570,10 +2845,10 @@ static void on_activate(GtkApplication *gtk_app, gpointer data) {
     gtk_widget_set_tooltip_text(a->roll_btn, "Roll fresh samples from Banks A/B/D1/D2 with duration-aware Auto-Stretch");
     g_signal_connect(a->roll_btn, "clicked", G_CALLBACK(on_roll_clicked), a);
 
-    a->auto_btn = gtk_toggle_button_new_with_label("Auto");
+    a->auto_btn = gtk_toggle_button_new_with_label("Auto Roll");
     gtk_widget_add_css_class(a->auto_btn, "qs-toggle");
     gtk_widget_add_css_class(a->auto_btn, "qs-grp-motion");
-    gtk_widget_set_tooltip_text(a->auto_btn, "Master Auto: rotates Layer A & Layer B from Banks A/B with Auto-Stretch (does not alter Key/Mode/Layers D & E)");
+    gtk_widget_set_tooltip_text(a->auto_btn, "Auto Roll: rotates Layer A & Layer B from Banks A/B with Auto-Stretch (does not alter Key/Mode/Layers D & E)");
     g_signal_connect(a->auto_btn, "toggled", G_CALLBACK(on_master_auto_toggled), a);
 
     GtkWidget *spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
@@ -2756,6 +3031,7 @@ static void on_shutdown(GApplication *gapp, gpointer data) {
         clear_custom_pool(a, s, 0);
     }
     cleanup_bundle_tmp_dir(a);
+    cancel_custom_lead_commit(a);
     if (a->timer_id > 0) {
         g_source_remove(a->timer_id);
         a->timer_id = 0;

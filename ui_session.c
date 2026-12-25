@@ -1018,6 +1018,7 @@ static int save_config_to_path(LabApp *a, const char *path, int include_banks) {
     fprintf(f, "scale_mode=%d\n", atomic_load_explicit(&p->scale_mode, memory_order_relaxed));
     fprintf(f, "mode_auto=%d\n", atomic_load_explicit(&p->mode_auto, memory_order_relaxed));
     fprintf(f, "modal_sieve=%d\n", atomic_load_explicit(&p->modal_sieve, memory_order_relaxed));
+    write_cfg_double(f, "ref_a_hz", "%.1f", atomic_load_explicit(&p->ref_a_hz, memory_order_relaxed));
     fprintf(f, "randomize=%d\n", atomic_load_explicit(&p->randomize, memory_order_relaxed));
     write_cfg_double(f, "breathe", "%.4f", atomic_load_explicit(&p->breathe, memory_order_relaxed));
     write_cfg_double(f, "tone_lfo", "%.4f", atomic_load_explicit(&p->tone_lfo, memory_order_relaxed));
@@ -1039,6 +1040,11 @@ static int save_config_to_path(LabApp *a, const char *path, int include_banks) {
     write_cfg_double(f, "waves_level", "%.4f", atomic_load_explicit(&p->waves_level, memory_order_relaxed));
     fprintf(f, "creek_on=%d\n", a->creek_mode);
     write_cfg_double(f, "creek_level", "%.4f", atomic_load_explicit(&p->creek_level, memory_order_relaxed));
+    fprintf(f, "cymbal_on=%d\n", a->cymbal_mode);
+    write_cfg_double(f, "cymbal_level", "%.4f", atomic_load_explicit(&p->cymbal_level, memory_order_relaxed));
+    fprintf(f, "cymbal_nudge=%d\n", a->cymbal_nudge);
+    fprintf(f, "cymbal_sync_mode=%d\n", a->cymbal_sync_mode);
+    fprintf(f, "cymbal_sync_ratio=%d\n", a->cymbal_sync_ratio);
 
     for (int v = 0; v < PS_MEL_VOICE_COUNT; v++) {
         PsMelVoiceParams *vc = &p->mel_voice[v];
@@ -1046,8 +1052,6 @@ static int save_config_to_path(LabApp *a, const char *path, int include_banks) {
         char key[64];
         fprintf(f, "mel_%s_en=%d\n", n, a->mel_mode[v]);
         fprintf(f, "mel_%s_fx=%d\n", n, atomic_load_explicit(&vc->fx, memory_order_relaxed));
-        fprintf(f, "mel_%s_od=%d\n", n, atomic_load_explicit(&vc->on_drift, memory_order_relaxed));
-        fprintf(f, "mel_%s_roll=%d\n", n, a->mel_roll[v]);
         fprintf(f, "mel_%s_rep=%d\n", n, atomic_load_explicit(&vc->repeats, memory_order_relaxed));
         snprintf(key, sizeof(key), "mel_%s_lvl", n);
         write_cfg_double(f, key, "%.4f", atomic_load_explicit(&vc->level, memory_order_relaxed));
@@ -1061,10 +1065,10 @@ static int save_config_to_path(LabApp *a, const char *path, int include_banks) {
         const char *pfx = (s == 0) ? "custom1" : "custom2";
         PsCustomParams *cp = &p->custom[s];
         char key[64];
-        fprintf(f, "%s_path=%s\n", pfx, custom_ref[s]);
         fprintf(f, "%s_mute=%d\n", pfx, atomic_load_explicit(&cp->mute, memory_order_relaxed));
-        fprintf(f, "%s_loop=%d\n", pfx, atomic_load_explicit(&cp->loop, memory_order_relaxed));
         fprintf(f, "%s_key_lock=%d\n", pfx, a->custom_key_mode[s]);
+        fprintf(f, "%s_path=%s\n", pfx, custom_ref[s]);
+        fprintf(f, "%s_loop=%d\n", pfx, atomic_load_explicit(&cp->loop, memory_order_relaxed));
         fprintf(f, "%s_fx=%d\n", pfx, atomic_load_explicit(&cp->fx, memory_order_relaxed));
         fprintf(f, "%s_wide=%d\n", pfx, atomic_load_explicit(&cp->wide, memory_order_relaxed));
         fprintf(f, "%s_on_drift=%d\n", pfx, atomic_load_explicit(&cp->on_drift, memory_order_relaxed));
@@ -1075,6 +1079,8 @@ static int save_config_to_path(LabApp *a, const char *path, int include_banks) {
         write_cfg_double(f, key, "%.2f", a->custom_accent_spc[s]);
         snprintf(key, sizeof(key), "%s_swap_sec", pfx);
         write_cfg_double(f, key, "%.1f", a->custom_swap_sec[s]);
+        snprintf(key, sizeof(key), "%s_drift_len", pfx);
+        write_cfg_double(f, key, "%.1f", a->custom_drift_len[s]);
         if (a->custom_pool[s] && a->custom_pool[s]->len > 0) {
             const char *tag = (s == 0) ? "D1" : "D2";
             guint p_out = 0;
@@ -1247,14 +1253,15 @@ static void reset_to_defaults(LabApp *a) {
     gtk_range_set_value(GTK_RANGE(a->waves_sc), 0.35);
     set_creek_mode(a, 0);
     gtk_range_set_value(GTK_RANGE(a->creek_sc), 0.35);
+    set_cymbal_mode(a, 0);
+    set_cymbal_sync_mode(a, 0);
+    set_cymbal_nudge(a, 0);
+    set_cymbal_sync_ratio(a, 0);
+    gtk_range_set_value(GTK_RANGE(a->cymbal_sc), 0.35);
 
     for (int v = 0; v < PS_MEL_VOICE_COUNT; v++) {
         set_mel_mode(a, v, 0);
         set_mel_fx_mode(a, v, 1);
-        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->mel_od_btn[v]), FALSE);
-        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->mel_roll_btn[v]), FALSE);
-        a->mel_roll[v] = 0;
-        a->auto_mel_sec[v] = 0.0;
         gtk_drop_down_set_selected(GTK_DROP_DOWN(a->mel_rep_drop[v]), 0);
         gtk_range_set_value(GTK_RANGE(a->mel_lvl_sc[v]), 0.45);
         gtk_range_set_value(GTK_RANGE(a->mel_spc_sc[v]), 22.0);
@@ -1272,20 +1279,22 @@ static void reset_to_defaults(LabApp *a) {
         a->custom_info_raw[s][0] = '\0';
         update_custom_file_label(a, s);
         gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->custom_mute_btn[s]), FALSE);
-        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->custom_loop_btn[s]), FALSE);
+        set_custom_loop_mode(a, s, 0);
         set_custom_key_mode(a, s, 1);
         set_custom_fx_mode(a, s, 1);
         gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->custom_wide_btn[s]), FALSE);
-        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->custom_ondrift_btn[s]), FALSE);
         gtk_drop_down_set_selected(GTK_DROP_DOWN(a->custom_rep_drop[s]), 0);
         gtk_range_set_value(GTK_RANGE(a->custom_lvl_sc[s]), 0.50);
         a->custom_accent_spc[s] = 22.0;
         a->custom_swap_sec[s] = 60.0;
+        a->custom_drift_len[s] = 61.0;
         atomic_store_explicit(&a->p->custom[s].spacing, 22.0f, memory_order_relaxed);
+        atomic_store_explicit(&a->p->custom[s].drift_len, 61.0f, memory_order_relaxed);
         sync_custom_timing_ui(a, s);
     }
 
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->sieve_btn), FALSE);
+    set_ref_a_hz(a, 440.0);
     set_randomize_mode(a, 0);
     atomic_store_explicit(&a->p->balance, 0.0f, memory_order_relaxed);
     gtk_range_set_value(GTK_RANGE(a->brt_sc), 0.35);
@@ -1376,6 +1385,7 @@ static uint64_t session_state_hash(LabApp *a) {
         h = fnv_u32(h, (uint32_t)atomic_load_explicit(&p->scale_mode, memory_order_relaxed));
     }
     h = fnv_u32(h, (uint32_t)atomic_load_explicit(&p->modal_sieve, memory_order_relaxed));
+    h = fnv_f32(h, atomic_load_explicit(&p->ref_a_hz, memory_order_relaxed));
     h = fnv_u32(h, (uint32_t)atomic_load_explicit(&p->randomize, memory_order_relaxed));
     h = fnv_f32(h, atomic_load_explicit(&p->breathe, memory_order_relaxed));
     h = fnv_f32(h, atomic_load_explicit(&p->tone_lfo, memory_order_relaxed));
@@ -1397,13 +1407,16 @@ static uint64_t session_state_hash(LabApp *a) {
     h = fnv_f32(h, atomic_load_explicit(&p->waves_level, memory_order_relaxed));
     h = fnv_u32(h, (uint32_t)a->creek_mode);
     h = fnv_f32(h, atomic_load_explicit(&p->creek_level, memory_order_relaxed));
+    h = fnv_u32(h, (uint32_t)a->cymbal_mode);
+    h = fnv_u32(h, (uint32_t)a->cymbal_sync_mode);
+    h = fnv_u32(h, (uint32_t)a->cymbal_nudge);
+    h = fnv_u32(h, (uint32_t)a->cymbal_sync_ratio);
+    h = fnv_f32(h, atomic_load_explicit(&p->cymbal_level, memory_order_relaxed));
 
     for (int v = 0; v < PS_MEL_VOICE_COUNT; v++) {
         PsMelVoiceParams *vc = &p->mel_voice[v];
-        h = fnv_u32(h, (uint32_t)a->mel_roll[v]);
-        h = fnv_u32(h, a->mel_roll[v] ? (uint32_t)(a->mel_mode[v] > 0) : (uint32_t)a->mel_mode[v]);
+        h = fnv_u32(h, (uint32_t)a->mel_mode[v]);
         h = fnv_u32(h, (uint32_t)atomic_load_explicit(&vc->fx, memory_order_relaxed));
-        h = fnv_u32(h, (uint32_t)atomic_load_explicit(&vc->on_drift, memory_order_relaxed));
         h = fnv_u32(h, (uint32_t)atomic_load_explicit(&vc->repeats, memory_order_relaxed));
         h = fnv_f32(h, atomic_load_explicit(&vc->level, memory_order_relaxed));
         h = fnv_f32(h, atomic_load_explicit(&vc->spacing, memory_order_relaxed));
@@ -1432,6 +1445,7 @@ static uint64_t session_state_hash(LabApp *a) {
         h = fnv_f32(h, atomic_load_explicit(&cp->level, memory_order_relaxed));
         h = fnv_f32(h, (float)a->custom_accent_spc[s]);
         h = fnv_f32(h, (float)a->custom_swap_sec[s]);
+        h = fnv_f32(h, (float)a->custom_drift_len[s]);
     }
 
     h = fnv_u32(h, (uint32_t)a->master_auto);
@@ -1661,6 +1675,8 @@ int load_config_from_path(LabApp *a, const char *path, int is_session) {
             gtk_check_button_set_active(GTK_CHECK_BUTTON(a->mode_auto_chk), atoi(v) != 0);
         } else if (strcmp(k, "modal_sieve") == 0) {
             gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->sieve_btn), atoi(v) != 0);
+        } else if (strcmp(k, "ref_a_hz") == 0) {
+            set_ref_a_hz(a, parse_cfg_double(v));
         } else if (strcmp(k, "randomize") == 0) {
             set_randomize_mode(a, atoi(v));
         } else if (strcmp(k, "fx_target") == 0 || strcmp(k, "route_mode") == 0) {
@@ -1701,6 +1717,16 @@ int load_config_from_path(LabApp *a, const char *path, int is_session) {
             set_creek_mode(a, atoi(v));
         } else if (strcmp(k, "creek_level") == 0) {
             gtk_range_set_value(GTK_RANGE(a->creek_sc), parse_cfg_double(v));
+        } else if (strcmp(k, "cymbal_on") == 0) {
+            set_cymbal_mode(a, atoi(v));
+        } else if (strcmp(k, "cymbal_level") == 0) {
+            gtk_range_set_value(GTK_RANGE(a->cymbal_sc), parse_cfg_double(v));
+        } else if (strcmp(k, "cymbal_nudge") == 0) {
+            set_cymbal_nudge(a, atoi(v));
+        } else if (strcmp(k, "cymbal_sync_mode") == 0) {
+            set_cymbal_sync_mode(a, atoi(v));
+        } else if (strcmp(k, "cymbal_sync_ratio") == 0) {
+            set_cymbal_sync_ratio(a, atoi(v));
         } else if (strcmp(k, "layer_d_dissolve") == 0 || strcmp(k, "drone_dissonance") == 0) {
             gtk_range_set_value(GTK_RANGE(a->dis_sc), parse_cfg_double(v));
         } else if (strcmp(k, "layer_d_tone_hz") == 0 || strcmp(k, "drone_tone") == 0) {
@@ -1726,11 +1752,6 @@ int load_config_from_path(LabApp *a, const char *path, int is_session) {
             int fxm = atoi(v);
             for (int mv = 0; mv < PS_MEL_VOICE_COUNT; mv++) {
                 set_mel_fx_mode(a, mv, fxm);
-            }
-        } else if (strcmp(k, "mel_on_drift") == 0) {
-            gboolean b = atoi(v) != 0;
-            for (int mv = 0; mv < PS_MEL_VOICE_COUNT; mv++) {
-                gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->mel_od_btn[mv]), b);
             }
         } else if (strcmp(k, "mel_repeats") == 0) {
             int rep = atoi(v) - 1;
@@ -1760,10 +1781,6 @@ int load_config_from_path(LabApp *a, const char *path, int is_session) {
                         set_mel_mode(a, mv, atoi(v));
                     } else if (strcmp(sub, "fx") == 0) {
                         set_mel_fx_mode(a, mv, atoi(v));
-                    } else if (strcmp(sub, "od") == 0 || strcmp(sub, "on_drift") == 0) {
-                        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->mel_od_btn[mv]), atoi(v) != 0);
-                    } else if (strcmp(sub, "roll") == 0) {
-                        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->mel_roll_btn[mv]), atoi(v) != 0);
                     } else if (strcmp(sub, "rep") == 0 || strcmp(sub, "repeats") == 0) {
                         int rep = atoi(v) - 1;
                         if (rep >= 0 && rep < 3) {
@@ -1805,7 +1822,11 @@ int load_config_from_path(LabApp *a, const char *path, int is_session) {
             } else if (strcmp(sub, "mute") == 0) {
                 gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->custom_mute_btn[s]), atoi(v) != 0);
             } else if (strcmp(sub, "loop") == 0) {
-                gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->custom_loop_btn[s]), atoi(v) != 0);
+                if (atoi(v) != 0) {
+                    set_custom_loop_mode(a, s, 1);
+                } else if (a->custom_loop_mode[s] == 1) {
+                    set_custom_loop_mode(a, s, 0);
+                }
             } else if (strcmp(sub, "key_lock") == 0) {
                 set_custom_key_mode(a, s, atoi(v));
             } else if (strcmp(sub, "fx") == 0) {
@@ -1813,7 +1834,13 @@ int load_config_from_path(LabApp *a, const char *path, int is_session) {
             } else if (strcmp(sub, "wide") == 0) {
                 gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->custom_wide_btn[s]), atoi(v) != 0);
             } else if (strcmp(sub, "on_drift") == 0) {
-                gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->custom_ondrift_btn[s]), atoi(v) != 0);
+                if (atoi(v) != 0) {
+                    if (a->custom_loop_mode[s] != 1) {
+                        set_custom_loop_mode(a, s, 2);
+                    }
+                } else if (a->custom_loop_mode[s] == 2) {
+                    set_custom_loop_mode(a, s, 0);
+                }
             } else if (strcmp(sub, "repeats") == 0) {
                 int rep = atoi(v) - 1;
                 if (rep >= 0 && rep < 3) {
@@ -1840,6 +1867,16 @@ int load_config_from_path(LabApp *a, const char *path, int is_session) {
                     sv = 241.0;
                 }
                 a->custom_swap_sec[s] = sv;
+            } else if (strcmp(sub, "drift_len") == 0) {
+                double dl = parse_cfg_double(v);
+                if (dl < 4.0) {
+                    dl = 4.0;
+                }
+                if (dl > 61.0) {
+                    dl = 61.0;
+                }
+                a->custom_drift_len[s] = dl;
+                atomic_store_explicit(&a->p->custom[s].drift_len, (float)dl, memory_order_relaxed);
             }
         } else if (strncmp(k, "layer_a_", 8) == 0 || strncmp(k, "layer_b_", 8) == 0) {
             int idx = (strncmp(k, "layer_b_", 8) == 0) ? PS_LAYER_B : PS_LAYER_A;
@@ -1940,9 +1977,6 @@ int load_config_from_path(LabApp *a, const char *path, int is_session) {
         }
     }
     for (int s = 0; s < PS_CUSTOM_SLOTS; s++) {
-        if (atomic_load_explicit(&a->p->custom[s].loop, memory_order_relaxed) && atomic_load_explicit(&a->p->custom[s].on_drift, memory_order_relaxed)) {
-            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->custom_ondrift_btn[s]), FALSE);
-        }
         sync_custom_timing_ui(a, s);
         if (a->custom_pool[s] && a->custom_pool[s]->len > 0) {
             if (a->custom_path[s][0] == '\0' || !path_in_custom_pool(a, s, a->custom_path[s])) {

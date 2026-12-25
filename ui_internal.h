@@ -97,6 +97,8 @@ struct LabApp {
     GtkWidget *key_auto_chk;
     GtkWidget *mode_drop;
     GtkWidget *mode_auto_chk;
+    GtkWidget *ref_a_btn;
+    GtkWidget *ref_a_spin;
     GtkWidget *time_label;
     GtkWidget *meter_area;
 
@@ -106,12 +108,16 @@ struct LabApp {
     GtkWidget *waves_sc;
     GtkWidget *creek_btn;
     GtkWidget *creek_sc;
+    GtkWidget *cymbal_btn;
+    GtkWidget *cymbal_sync_btn;
+    GtkWidget *cymbal_nudge_rst;
+    GtkWidget *cymbal_bank_lbl;
+    GtkWidget *cymbal_bpm_lbl;
+    GtkWidget *cymbal_sc;
 
     GtkWidget *mel_en_btn[PS_MEL_VOICE_COUNT];
     GtkWidget *mel_test_btn[PS_MEL_VOICE_COUNT];
     GtkWidget *mel_fx_btn[PS_MEL_VOICE_COUNT];
-    GtkWidget *mel_od_btn[PS_MEL_VOICE_COUNT];
-    GtkWidget *mel_roll_btn[PS_MEL_VOICE_COUNT];
     GtkWidget *mel_rep_drop[PS_MEL_VOICE_COUNT];
     GtkWidget *mel_lvl_sc[PS_MEL_VOICE_COUNT];
     GtkWidget *mel_spc_sc[PS_MEL_VOICE_COUNT];
@@ -127,7 +133,6 @@ struct LabApp {
     GtkWidget *custom_kl_btn[PS_CUSTOM_SLOTS];
     GtkWidget *custom_fx_btn[PS_CUSTOM_SLOTS];
     GtkWidget *custom_wide_btn[PS_CUSTOM_SLOTS];
-    GtkWidget *custom_ondrift_btn[PS_CUSTOM_SLOTS];
     GtkWidget *custom_rep_drop[PS_CUSTOM_SLOTS];
     GtkWidget *custom_lvl_sc[PS_CUSTOM_SLOTS];
     GtkWidget *custom_spc_title[PS_CUSTOM_SLOTS];
@@ -178,11 +183,17 @@ struct LabApp {
     int rain_mode;
     int waves_mode;
     int creek_mode;
+    int cymbal_mode;
+    int cymbal_click_dir;
+    int cymbal_nudge;
+    int cymbal_sync_mode;
+    int cymbal_sync_ratio;
+    int last_cym_bpm_sig;
     int mel_mode[PS_MEL_VOICE_COUNT];
     int mel_fx_mode[PS_MEL_VOICE_COUNT];
-    int mel_roll[PS_MEL_VOICE_COUNT];
     int custom_key_mode[PS_CUSTOM_SLOTS];
     int custom_fx_mode[PS_CUSTOM_SLOTS];
+    int custom_loop_mode[PS_CUSTOM_SLOTS];
     int pending_roll[PS_LAYER_COUNT];
     int pending_roll_rnd[PS_LAYER_COUNT];
     int pending_roll_d[PS_CUSTOM_SLOTS];
@@ -196,8 +207,10 @@ struct LabApp {
     char pending_path_d[PS_CUSTOM_SLOTS][PS_PATH_MAX];
     int last_mel_spc_sig[PS_MEL_VOICE_COUNT];
     int last_cust_spc_sig[PS_CUSTOM_SLOTS];
+    int last_cust_key_sig[PS_CUSTOM_SLOTS];
     double custom_accent_spc[PS_CUSTOM_SLOTS];
     double custom_swap_sec[PS_CUSTOM_SLOTS];
+    double custom_drift_len[PS_CUSTOM_SLOTS];
     int custom_spc_sync[PS_CUSTOM_SLOTS];
     GPtrArray *custom_pool[PS_CUSTOM_SLOTS];
     int custom_pool_idx[PS_CUSTOM_SLOTS];
@@ -209,6 +222,8 @@ struct LabApp {
 
     LayerUI layer_ui[PS_LAYER_COUNT];
     guint timer_id;
+    guint lead_commit_timer_id;
+    int lead_commit_slot;
     GCancellable *mp3_cancellable;
     double key_auto_sec;
     double mode_auto_sec;
@@ -220,7 +235,6 @@ struct LabApp {
     double auto_a_sec;
     double auto_b_sec;
     double auto_d_sec[PS_CUSTOM_SLOTS];
-    double auto_mel_sec[PS_MEL_VOICE_COUNT];
 
     float vis_l;
     float vis_r;
@@ -252,6 +266,30 @@ static inline void ui_cairo_rounded_rect(cairo_t *cr, double x, double y, double
     cairo_arc(cr, x + rad, y + h - rad, rad, M_PI * 0.5, M_PI);
     cairo_arc(cr, x + rad, y + rad, rad, M_PI, M_PI * 1.5);
     cairo_close_path(cr);
+}
+
+/** @brief Returns 1 if Layer A or Layer B is loaded, unmuted, and has Pitch Drift enabled. */
+static inline int ui_any_ab_drift(const LabApp *a) {
+    if (!a || !a->p) {
+        return 0;
+    }
+    for (int l = 0; l < PS_LAYER_COUNT; l++) {
+        if (atomic_load_explicit(&a->p->layer[l].ui_loaded, memory_order_relaxed) &&
+            !atomic_load_explicit(&a->p->layer[l].mute, memory_order_relaxed) &&
+            atomic_load_explicit(&a->p->layer[l].drift_on, memory_order_relaxed)) {
+            return 1;
+            }
+    }
+    return 0;
+}
+
+/** @brief Returns the natural ambient default BPM for Rhythm modes 1..10 (Digital + Analog). */
+static inline double ui_rhythm_default_bpm(int mode) {
+    static const double DEF_BPM[PS_RHYTHM_TOTAL_COUNT + 1] = {108.0, 108.0, 108.0, 80.0, 101.0, 110.0, 99.0, 101.0, 105.5, 140.0, 95.5};
+    if (mode < 0 || mode > PS_RHYTHM_TOTAL_COUNT) {
+        return 108.0;
+    }
+    return DEF_BPM[mode];
 }
 
 /** @brief Closes a transient popup window when Escape is pressed. */
@@ -295,6 +333,9 @@ void set_status_kv(LabApp *a, const char *topic, const char *val);
 
 /** @brief Updates the main window titlebar with the active session name or "Unsaved Session". */
 void update_window_title(LabApp *a);
+
+/** @brief Sets Concert Pitch Reference A (415.0 .. 466.0 Hz) and syncs the top-bar button and popover spinbutton. */
+void set_ref_a_hz(LabApp *a, double hz);
 
 /** @brief Updates Layer D2 & D3 Test button sensitivity based on loaded and Loop state. */
 void update_test_buttons(LabApp *a);
@@ -344,13 +385,18 @@ int path_in_custom_pool(LabApp *a, int s, const char *path);
 /** @brief Verifies playlist files on disk, auto-healing moved files via Bank D1/D2 and pruning missing ones. */
 int heal_custom_pool(LabApp *a, int s);
 
-/** @brief Switches the Layer D right-hand slider between Accent Spc (1-60 s) and Loop Swap Time (15-240 s / ∞). */
+/** @brief Switches the Layer D right-hand slider between Accent Spc (1-60 s), Loop Swap (1-240 s / Hold), and Drift Len (4-60 s / Full). */
 void sync_custom_timing_ui(LabApp *a, int s);
 
-/** @brief Sets Layer C Soft Rain / Ocean Waves / Running Creek mode (0..2). */
+/** @brief Sets Layer C Rain / Waves / Creek / Rhythm mode, free-run tempo nudge, and synced ratio. */
 void set_rain_mode(LabApp *a, int mode);
 void set_waves_mode(LabApp *a, int mode);
 void set_creek_mode(LabApp *a, int mode);
+void set_cymbal_mode(LabApp *a, int mode);
+/** @brief Sets Rhythm sync source (0 = Auto, 1 = D1, 2 = D2, 3 = Free). */
+void set_cymbal_sync_mode(LabApp *a, int sync_mode);
+void set_cymbal_nudge(LabApp *a, int nudge);
+void set_cymbal_sync_ratio(LabApp *a, int ratio);
 
 /** @brief Sets Layer D1 procedural voice variant (0..3). */
 void set_mel_mode(LabApp *a, int v, int mode);
@@ -408,27 +454,32 @@ void attach_rclick_off(GtkWidget *btn, GCallback cb, gpointer data);
 void set_randomize_mode(LabApp *a, int mode);
 void on_randomize_clicked(GtkButton *btn, gpointer data);
 void on_randomize_rclick(GtkGestureClick *g, int n, double x, double y, gpointer data);
-void on_rain_clicked(GtkButton *btn, gpointer data);
-void on_rain_rclick(GtkGestureClick *g, int n, double x, double y, gpointer data);
-void on_waves_clicked(GtkButton *btn, gpointer data);
-void on_waves_rclick(GtkGestureClick *g, int n, double x, double y, gpointer data);
-void on_creek_clicked(GtkButton *btn, gpointer data);
-void on_creek_rclick(GtkGestureClick *g, int n, double x, double y, gpointer data);
+void on_cymbal_btn_pressed(GtkGestureClick *g, int n, double x, double y, gpointer data);
+void on_bed_clicked(GtkButton *btn, gpointer data);
+void on_bed_rclick(GtkGestureClick *g, int n, double x, double y, gpointer data);
+void on_cymbal_sync_clicked(GtkButton *btn, gpointer data);
+void on_cymbal_sync_rclick(GtkGestureClick *g, int n, double x, double y, gpointer data);
+void on_cymbal_sync_clicked(GtkButton *btn, gpointer data);
+void on_cymbal_sync_rclick(GtkGestureClick *g, int n, double x, double y, gpointer data);
+void on_cymbal_nudge_dec_clicked(GtkButton *btn, gpointer data);
+void on_cymbal_nudge_rst_clicked(GtkButton *btn, gpointer data);
+void on_cymbal_nudge_inc_clicked(GtkButton *btn, gpointer data);
 void on_mel_en_clicked(GtkButton *btn, gpointer data);
 void on_mel_en_rclick(GtkGestureClick *g, int n, double x, double y, gpointer data);
 void on_mel_test_clicked(GtkButton *btn, gpointer data);
 void set_mel_fx_mode(LabApp *a, int v, int mode);
 void on_mel_fx_clicked(GtkButton *btn, gpointer data);
 void on_mel_fx_rclick(GtkGestureClick *g, int n, double x, double y, gpointer data);
-void on_mel_ondrift_toggled(GtkToggleButton *btn, gpointer data);
-void on_mel_roll_toggled(GtkToggleButton *btn, gpointer data);
 void on_mel_repeats_changed(GObject *obj, GParamSpec *pspec, gpointer data);
 void on_custom_test_clicked(GtkButton *btn, gpointer data);
 void on_custom_mute_toggled(GtkToggleButton *btn, gpointer data);
 void set_solo_target(LabApp *a, int target);
 void attach_mute_solo(LabApp *a, GtkWidget *btn, int target);
 void on_custom_timing_changed(GtkRange *range, gpointer data);
-void on_custom_loop_toggled(GtkToggleButton *btn, gpointer data);
+void set_custom_loop_mode(LabApp *a, int s, int mode);
+void on_custom_loop_clicked(GtkButton *btn, gpointer data);
+void on_custom_loop_rclick(GtkGestureClick *g, int n, double x, double y, gpointer data);
+void cancel_custom_lead_commit(LabApp *a);
 void set_custom_key_mode(LabApp *a, int s, int mode);
 void apply_custom_key_lead(LabApp *a, int s);
 int ui_load_custom_slot(LabApp *a, int s, const char *path, char *out_info, size_t info_sz);
@@ -438,7 +489,6 @@ void set_custom_fx_mode(LabApp *a, int s, int mode);
 void on_custom_fx_clicked(GtkButton *btn, gpointer data);
 void on_custom_fx_rclick(GtkGestureClick *g, int n, double x, double y, gpointer data);
 void on_custom_wide_toggled(GtkToggleButton *btn, gpointer data);
-void on_custom_ondrift_toggled(GtkToggleButton *btn, gpointer data);
 void on_custom_repeats_changed(GObject *obj, GParamSpec *pspec, gpointer data);
 void on_custom_load_clicked(GtkButton *btn, gpointer data);
 void on_meter_draw(GtkDrawingArea *area, cairo_t *cr, int w, int h, gpointer data);

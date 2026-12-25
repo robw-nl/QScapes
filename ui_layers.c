@@ -5,12 +5,16 @@
  */
 
 #include "ui_internal.h"
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
-static const char *const RAIN_LABELS[3] = {"Soft Rain", "Rain 1", "Rain 2"};
-static const char *const WAVES_LABELS[3] = {"Ocean Waves", "Waves 1", "Waves 2"};
-static const char *const CREEK_LABELS[3] = {"Running Creek", "Creek 1", "Creek 2"};
+static const char *const BED_LABELS[4][PS_RHYTHM_TOTAL_COUNT + 1] = {{"Rain", "Rain 1", "Rain 2", "", "", "", "", "", "", "", ""},
+                                                                     {"Waves", "Waves 1", "Waves 2", "", "", "", "", "", "", "", ""},
+                                                                     {"Creek", "Creek 1", "Creek 2", "", "", "", "", "", "", "", ""},
+                                                                     {"Rhythm", "Ride", "Hi-Hat", "Shaker", "Groove", "Pulse", "Tribal", "Space", "Jazz",
+                                                                      "Swing", "Brushes"}};
+static const char *const CYM_SYNC_LABELS[4] = {"Auto", "D1", "D2", "Free"};
 static const char *const MEL_VAR_LABELS[PS_MEL_VOICE_COUNT][4] = {{"Bell", "Bell 1", "Bell 2", "Bell 3"},
                                                                   {"Bowl", "Bowl 1", "Bowl 2", "Bowl 3"},
                                                                   {"Sparkle", "Sparkle 1", "Sparkle 2", "Sparkle 3"},
@@ -63,67 +67,409 @@ void on_randomize_rclick(GtkGestureClick *g, int n, double x, double y, gpointer
     set_randomize_mode((LabApp *)data, 0);
 }
 
+static int find_bed_widget_idx(LabApp *a, GtkWidget *w) {
+    if (w == a->rain_btn) {
+        return 0;
+    }
+    if (w == a->waves_btn) {
+        return 1;
+    }
+    if (w == a->creek_btn) {
+        return 2;
+    }
+    if (w == a->cymbal_btn) {
+        return 3;
+    }
+    return -1;
+}
+
+static int rhythm_eff_src(LabApp *a) {
+    if (!a || !a->p || a->cymbal_sync_mode == 3) {
+        return 0;
+    }
+    int src = atomic_load_explicit(&a->p->ui_cymbal_src, memory_order_relaxed);
+    if (a->cymbal_sync_mode == 1 && src != 1) {
+        return 0;
+    }
+    if (a->cymbal_sync_mode == 2 && src != 2) {
+        return 0;
+    }
+    return src;
+}
+
+static double rhythm_ref_bpm(LabApp *a, int mode) {
+    if (a->cymbal_sync_mode != 3) {
+        double base = (double)atomic_load_explicit(&a->p->ui_cymbal_base_bpm, memory_order_relaxed);
+        if (base > 0.0) {
+            return (mode != 3 && base < 68.0) ? (base * 2.0) : base;
+        }
+    }
+    return ui_rhythm_default_bpm(mode);
+}
+
+static void update_rhythm_rst_style(LabApp *a) {
+    if (!a || !a->p || !a->cymbal_nudge_rst) {
+        return;
+    }
+    int src = rhythm_eff_src(a);
+    int lit = 0;
+    if (src == 1 || src == 2) {
+        double ref = rhythm_ref_bpm(a, (a->cymbal_mode > 0) ? a->cymbal_mode : 1);
+        lit = ((a->cymbal_sync_ratio < 0 && ref * 0.5 >= 30.0) || (a->cymbal_sync_ratio > 0 && ref * 2.0 <= 240.0)) ? 1 : 0;
+    } else {
+        lit = (a->cymbal_nudge != 0) ? 1 : 0;
+    }
+    if (lit) {
+        gtk_widget_add_css_class(a->cymbal_nudge_rst, "qs-active");
+    } else {
+        gtk_widget_remove_css_class(a->cymbal_nudge_rst, "qs-active");
+    }
+}
+
+static void update_rhythm_status(LabApp *a) {
+    if (!a || !a->p || a->cymbal_mode <= 0 || a->config_loading || !a->status_label || atomic_load_explicit(&a->export_active, memory_order_acquire)) {
+        return;
+    }
+    int mode = a->cymbal_mode;
+    int src = rhythm_eff_src(a);
+    double ref = rhythm_ref_bpm(a, mode);
+    char msg[96];
+    if (src == 1 || src == 2) {
+        const char *slot = (src == 1) ? "D1" : "D2";
+        int r = a->cymbal_sync_ratio;
+        double bpm = ref;
+        const char *rstr = "1×";
+        if (r < 0 && ref * 0.5 >= 30.0) {
+            bpm = ref * 0.5;
+            rstr = "½×";
+        } else if (r > 0 && ref * 2.0 <= 240.0) {
+            bpm = ref * 2.0;
+            rstr = "2×";
+        }
+        snprintf(msg, sizeof(msg), "%s  ·  %.0f BPM (%s synced to %s)", BED_LABELS[3][mode], bpm, rstr, slot);
+    } else {
+        int nudge = a->cymbal_nudge;
+        double mult = pow(1.05, (double)nudge);
+        double bpm = ref * mult;
+        if (bpm < 30.0) {
+            bpm = 30.0;
+        } else if (bpm > 240.0) {
+            bpm = 240.0;
+        }
+        if (nudge == 0) {
+            const char *tag = (a->cymbal_sync_mode == 3) ? "free" : "ambient feel";
+            snprintf(msg, sizeof(msg), "%s  ·  %.0f BPM (%s)", BED_LABELS[3][mode], bpm, tag);
+        } else {
+            long pct = lround((mult - 1.0) * 100.0);
+            snprintf(msg, sizeof(msg), "%s  ·  %.0f BPM (%+ld%%)", BED_LABELS[3][mode], bpm, pct);
+        }
+    }
+    set_status_kv(a, "Rhythm:", msg);
+}
+
+static void set_bed_mode(LabApp *a, int bed, int mode) {
+    if (!a || !a->p || bed < 0 || bed > 3) {
+        return;
+    }
+    int max_mode = (bed == 3) ? PS_RHYTHM_TOTAL_COUNT : 2;
+    mode = (mode < 0) ? 0 : ((mode > max_mode) ? max_mode : mode);
+    int *modes[4] = {&a->rain_mode, &a->waves_mode, &a->creek_mode, &a->cymbal_mode};
+    _Atomic int *atoms[4] = {&a->p->rain_on, &a->p->waves_on, &a->p->creek_on, &a->p->cymbal_on};
+    GtkWidget *btns[4] = {a->rain_btn, a->waves_btn, a->creek_btn, a->cymbal_btn};
+    *modes[bed] = mode;
+    atomic_store_explicit(atoms[bed], mode, memory_order_relaxed);
+    apply_cycle_btn(btns[bed], BED_LABELS[bed], mode);
+
+    if (bed == 3) {
+        if (btns[3]) {
+            if (mode >= 1 && mode <= PS_RHYTHM_DIGITAL_COUNT) {
+                gtk_widget_add_css_class(btns[3], "qs-rhythm-dig");
+                gtk_widget_remove_css_class(btns[3], "qs-rhythm-ana");
+            } else if (mode > PS_RHYTHM_DIGITAL_COUNT) {
+                gtk_widget_remove_css_class(btns[3], "qs-rhythm-dig");
+                gtk_widget_add_css_class(btns[3], "qs-rhythm-ana");
+            } else {
+                gtk_widget_remove_css_class(btns[3], "qs-rhythm-dig");
+                gtk_widget_remove_css_class(btns[3], "qs-rhythm-ana");
+            }
+        }
+        if (a->cymbal_bank_lbl) {
+            char btxt[20];
+            if (mode >= 1 && mode <= PS_RHYTHM_DIGITAL_COUNT) {
+                snprintf(btxt, sizeof(btxt), "Dig %d/%d", mode, PS_RHYTHM_DIGITAL_COUNT);
+            } else if (mode > PS_RHYTHM_DIGITAL_COUNT) {
+                snprintf(btxt, sizeof(btxt), "Ana %d/%d", mode - PS_RHYTHM_DIGITAL_COUNT, PS_RHYTHM_ANALOG_COUNT);
+            } else {
+                snprintf(btxt, sizeof(btxt), "—");
+            }
+            gtk_label_set_text(GTK_LABEL(a->cymbal_bank_lbl), btxt);
+            gtk_widget_set_opacity(a->cymbal_bank_lbl, (mode > 0) ? 0.90 : 0.45);
+        }
+        if (mode > 0) {
+            update_rhythm_status(a);
+        }
+    }
+}
+
 void set_rain_mode(LabApp *a, int mode) {
-    mode = (mode < 0) ? 0 : ((mode > 2) ? 2 : mode);
-    a->rain_mode = mode;
-    atomic_store_explicit(&a->p->rain_on, mode, memory_order_relaxed);
-    apply_cycle_btn(a->rain_btn, RAIN_LABELS, mode);
+    set_bed_mode(a, 0, mode);
 }
 
 void set_waves_mode(LabApp *a, int mode) {
-    mode = (mode < 0) ? 0 : ((mode > 2) ? 2 : mode);
-    a->waves_mode = mode;
-    atomic_store_explicit(&a->p->waves_on, mode, memory_order_relaxed);
-    apply_cycle_btn(a->waves_btn, WAVES_LABELS, mode);
+    set_bed_mode(a, 1, mode);
 }
 
 void set_creek_mode(LabApp *a, int mode) {
-    mode = (mode < 0) ? 0 : ((mode > 2) ? 2 : mode);
-    a->creek_mode = mode;
-    atomic_store_explicit(&a->p->creek_on, mode, memory_order_relaxed);
-    apply_cycle_btn(a->creek_btn, CREEK_LABELS, mode);
+    set_bed_mode(a, 2, mode);
 }
 
-void on_rain_clicked(GtkButton *btn, gpointer data) {
+void set_cymbal_mode(LabApp *a, int mode) {
+    set_bed_mode(a, 3, mode);
+}
+
+void set_cymbal_sync_mode(LabApp *a, int sync_mode) {
+    if (!a || !a->p) {
+        return;
+    }
+    sync_mode = (sync_mode < 0) ? 0 : ((sync_mode > 3) ? 3 : sync_mode);
+    a->cymbal_sync_mode = sync_mode;
+    atomic_store_explicit(&a->p->cymbal_sync_mode, sync_mode, memory_order_relaxed);
+    if (a->cymbal_sync_btn) {
+        gtk_button_set_label(GTK_BUTTON(a->cymbal_sync_btn), CYM_SYNC_LABELS[sync_mode]);
+        if (sync_mode > 0) {
+            gtk_widget_add_css_class(a->cymbal_sync_btn, "qs-active");
+        } else {
+            gtk_widget_remove_css_class(a->cymbal_sync_btn, "qs-active");
+        }
+    }
+    update_rhythm_rst_style(a);
+    if (!a->config_loading && a->status_label && !atomic_load_explicit(&a->export_active, memory_order_acquire)) {
+        static const char *const SYNC_DESC[4] = {"Auto (locks to D1/D2 loops)", "D1 only (locks to Layer D1)", "D2 only (locks to Layer D2)",
+                                                 "Free (own steady internal tempo — 5% < > nudge)"};
+        set_status_kv(a, "Rhythm Sync:", SYNC_DESC[sync_mode]);
+    }
+}
+
+void on_cymbal_sync_clicked(GtkButton *btn, gpointer data) {
     (void)btn;
     LabApp *a = (LabApp *)data;
-    set_rain_mode(a, (a->rain_mode + 1) % 3);
+    if (a) {
+        set_cymbal_sync_mode(a, (a->cymbal_sync_mode + 1) % 4);
+    }
 }
 
-void on_rain_rclick(GtkGestureClick *g, int n, double x, double y, gpointer data) {
+void on_cymbal_sync_rclick(GtkGestureClick *g, int n, double x, double y, gpointer data) {
     (void)g;
     (void)n;
     (void)x;
     (void)y;
-    set_rain_mode((LabApp *)data, 0);
+    set_cymbal_sync_mode((LabApp *)data, 0);
 }
 
-void on_waves_clicked(GtkButton *btn, gpointer data) {
+void set_cymbal_nudge(LabApp *a, int nudge) {
+    if (!a || !a->p) {
+        return;
+    }
+    nudge = (nudge < -16) ? -16 : ((nudge > 16) ? 16 : nudge);
+    a->cymbal_nudge = nudge;
+    atomic_store_explicit(&a->p->cymbal_nudge, nudge, memory_order_relaxed);
+    update_rhythm_rst_style(a);
+    update_rhythm_status(a);
+}
+
+void set_cymbal_sync_ratio(LabApp *a, int ratio) {
+    if (!a || !a->p) {
+        return;
+    }
+    ratio = (ratio < -1) ? -1 : ((ratio > 1) ? 1 : ratio);
+    a->cymbal_sync_ratio = ratio;
+    atomic_store_explicit(&a->p->cymbal_sync_ratio, ratio, memory_order_relaxed);
+    update_rhythm_rst_style(a);
+    update_rhythm_status(a);
+}
+
+void on_cymbal_nudge_dec_clicked(GtkButton *btn, gpointer data) {
     (void)btn;
     LabApp *a = (LabApp *)data;
-    set_waves_mode(a, (a->waves_mode + 1) % 3);
+    if (!a || !a->p) {
+        return;
+    }
+    int can_status = (!a->config_loading && a->status_label && !atomic_load_explicit(&a->export_active, memory_order_acquire));
+    if (a->cymbal_mode <= 0) {
+        if (can_status) {
+            set_status_kv(a, "Rhythm:", "Off — click Rhythm left (Digital) or right (Analog) to enable");
+        }
+        return;
+    }
+    int src = rhythm_eff_src(a);
+    double ref = rhythm_ref_bpm(a, a->cymbal_mode);
+    if (src == 1 || src == 2) {
+        const char *slot = (src == 1) ? "D1" : "D2";
+        int cur_eff = (a->cymbal_sync_ratio < 0 && ref * 0.5 >= 30.0) ? -1 : ((a->cymbal_sync_ratio > 0 && ref * 2.0 <= 240.0) ? 1 : 0);
+        if (cur_eff <= -1) {
+            if (can_status) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "%s  ·  %.0f BPM (already at ½× min on %s)", BED_LABELS[3][a->cymbal_mode], ref * 0.5, slot);
+                set_status_kv(a, "Rhythm:", msg);
+            }
+            return;
+        }
+        int target = (cur_eff > 0) ? 0 : -1;
+        if (target < 0 && ref * 0.5 < 30.0) {
+            if (can_status) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "%s  ·  %.0f BPM (½× below 30 BPM limit on %s)", BED_LABELS[3][a->cymbal_mode], ref, slot);
+                set_status_kv(a, "Rhythm:", msg);
+            }
+            return;
+        }
+        set_cymbal_sync_ratio(a, target);
+    } else {
+        double cur_bpm = ref * pow(1.05, (double)a->cymbal_nudge);
+        if (a->cymbal_nudge <= -16 || cur_bpm <= 30.5) {
+            if (can_status) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "%s  ·  %.0f BPM (at 30 BPM min)", BED_LABELS[3][a->cymbal_mode], (cur_bpm < 30.0) ? 30.0 : cur_bpm);
+                set_status_kv(a, "Rhythm:", msg);
+            }
+            return;
+        }
+        set_cymbal_nudge(a, a->cymbal_nudge - 1);
+    }
 }
 
-void on_waves_rclick(GtkGestureClick *g, int n, double x, double y, gpointer data) {
-    (void)g;
+void on_cymbal_nudge_rst_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    LabApp *a = (LabApp *)data;
+    if (!a || !a->p) {
+        return;
+    }
+    if (a->cymbal_mode <= 0) {
+        set_cymbal_nudge(a, 0);
+        set_cymbal_sync_ratio(a, 0);
+        if (!a->config_loading && a->status_label && !atomic_load_explicit(&a->export_active, memory_order_acquire)) {
+            set_status_kv(a, "Rhythm:", "Tempo offsets reset");
+        }
+        return;
+    }
+    int src = rhythm_eff_src(a);
+    if (src == 1 || src == 2) {
+        set_cymbal_sync_ratio(a, 0);
+    } else {
+        set_cymbal_nudge(a, 0);
+    }
+}
+
+void on_cymbal_nudge_inc_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    LabApp *a = (LabApp *)data;
+    if (!a || !a->p) {
+        return;
+    }
+    int can_status = (!a->config_loading && a->status_label && !atomic_load_explicit(&a->export_active, memory_order_acquire));
+    if (a->cymbal_mode <= 0) {
+        if (can_status) {
+            set_status_kv(a, "Rhythm:", "Off — click Rhythm left (Digital) or right (Analog) to enable");
+        }
+        return;
+    }
+    int src = rhythm_eff_src(a);
+    double ref = rhythm_ref_bpm(a, a->cymbal_mode);
+    if (src == 1 || src == 2) {
+        const char *slot = (src == 1) ? "D1" : "D2";
+        int cur_eff = (a->cymbal_sync_ratio < 0 && ref * 0.5 >= 30.0) ? -1 : ((a->cymbal_sync_ratio > 0 && ref * 2.0 <= 240.0) ? 1 : 0);
+        if (cur_eff >= 1) {
+            if (can_status) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "%s  ·  %.0f BPM (already at 2× max on %s)", BED_LABELS[3][a->cymbal_mode], ref * 2.0, slot);
+                set_status_kv(a, "Rhythm:", msg);
+            }
+            return;
+        }
+        int target = (cur_eff < 0) ? 0 : 1;
+        if (target > 0 && ref * 2.0 > 240.0) {
+            if (can_status) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "%s  ·  %.0f BPM (2× exceeds 240 BPM limit on %s)", BED_LABELS[3][a->cymbal_mode], ref, slot);
+                set_status_kv(a, "Rhythm:", msg);
+            }
+            return;
+        }
+        set_cymbal_sync_ratio(a, target);
+    } else {
+        double cur_bpm = ref * pow(1.05, (double)a->cymbal_nudge);
+        if (a->cymbal_nudge >= 16 || cur_bpm >= 239.5) {
+            if (can_status) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "%s  ·  %.0f BPM (at 240 BPM max)", BED_LABELS[3][a->cymbal_mode], (cur_bpm > 240.0) ? 240.0 : cur_bpm);
+                set_status_kv(a, "Rhythm:", msg);
+            }
+            return;
+        }
+        set_cymbal_nudge(a, a->cymbal_nudge + 1);
+    }
+}
+
+void on_cymbal_btn_pressed(GtkGestureClick *g, int n, double x, double y, gpointer data) {
+    (void)n;
+    (void)y;
+    LabApp *a = (LabApp *)data;
+    if (!a) {
+        return;
+    }
+    GtkWidget *w = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(g));
+    int width = w ? gtk_widget_get_width(w) : 0;
+    a->cymbal_click_dir = (width > 0 && x < (double)width * 0.5) ? -1 : 1;
+}
+
+void on_bed_clicked(GtkButton *btn, gpointer data) {
+    LabApp *a = (LabApp *)data;
+    int bed = find_bed_widget_idx(a, GTK_WIDGET(btn));
+    if (bed >= 0) {
+        if (bed == 3) {
+            int cur = a->cymbal_mode;
+            int dir = a->cymbal_click_dir;
+            a->cymbal_click_dir = 0;
+            int next;
+            if (dir < 0) {
+                /* Left half: Digital bank (1..5 -> Off) */
+                if (cur >= 1 && cur < PS_RHYTHM_DIGITAL_COUNT) {
+                    next = cur + 1;
+                } else if (cur == PS_RHYTHM_DIGITAL_COUNT) {
+                    next = 0;
+                } else {
+                    next = 1;
+                }
+            } else if (dir > 0) {
+                /* Right half: Analog bank (6..10 -> Off) */
+                if (cur > PS_RHYTHM_DIGITAL_COUNT && cur < PS_RHYTHM_TOTAL_COUNT) {
+                    next = cur + 1;
+                } else if (cur == PS_RHYTHM_TOTAL_COUNT) {
+                    next = 0;
+                } else {
+                    next = PS_RHYTHM_DIGITAL_COUNT + 1;
+                }
+            } else {
+                next = (cur + 1) % (PS_RHYTHM_TOTAL_COUNT + 1);
+            }
+            set_bed_mode(a, 3, next);
+            return;
+        }
+        int *modes[3] = {&a->rain_mode, &a->waves_mode, &a->creek_mode};
+        set_bed_mode(a, bed, (*modes[bed] + 1) % 3);
+    }
+}
+
+void on_bed_rclick(GtkGestureClick *g, int n, double x, double y, gpointer data) {
     (void)n;
     (void)x;
     (void)y;
-    set_waves_mode((LabApp *)data, 0);
-}
-
-void on_creek_clicked(GtkButton *btn, gpointer data) {
-    (void)btn;
     LabApp *a = (LabApp *)data;
-    set_creek_mode(a, (a->creek_mode + 1) % 3);
-}
-
-void on_creek_rclick(GtkGestureClick *g, int n, double x, double y, gpointer data) {
-    (void)g;
-    (void)n;
-    (void)x;
-    (void)y;
-    set_creek_mode((LabApp *)data, 0);
+    GtkWidget *w = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(g));
+    int bed = find_bed_widget_idx(a, w);
+    if (bed >= 0) {
+        set_bed_mode(a, bed, 0);
+    }
 }
 
 /** @brief Attaches a right-click gesture to jump a multi-state button straight to Off. */
@@ -246,29 +592,6 @@ void on_mel_fx_rclick(GtkGestureClick *g, int n, double x, double y, gpointer da
     }
 }
 
-void on_mel_ondrift_toggled(GtkToggleButton *btn, gpointer data) {
-    LabApp *a = (LabApp *)data;
-    int v = find_mel_widget_idx(a->mel_od_btn, GTK_WIDGET(btn));
-    if (v >= 0) {
-        atomic_store_explicit(&a->p->mel_voice[v].on_drift, gtk_toggle_button_get_active(btn) ? 1 : 0, memory_order_relaxed);
-    }
-}
-
-/** @brief Toggles automatic variant rotation (1..3) for a Layer D1 procedural voice while playing. */
-void on_mel_roll_toggled(GtkToggleButton *btn, gpointer data) {
-    LabApp *a = (LabApp *)data;
-    int v = find_mel_widget_idx(a->mel_roll_btn, GTK_WIDGET(btn));
-    if (v < 0) {
-        return;
-    }
-    a->mel_roll[v] = gtk_toggle_button_get_active(btn) ? 1 : 0;
-    a->auto_mel_sec[v] = 0.0;
-    if (a->mel_roll[v] && !a->config_loading && a->mel_mode[v] == 0) {
-        int rnd = atomic_load_explicit(&a->p->randomize, memory_order_relaxed) ? 1 : 0;
-        set_mel_mode(a, v, rnd ? (1 + g_random_int_range(0, 3)) : 1);
-    }
-}
-
 void on_mel_repeats_changed(GObject *obj, GParamSpec *pspec, gpointer data) {
     (void)pspec;
     LabApp *a = (LabApp *)data;
@@ -375,12 +698,13 @@ void attach_mute_solo(LabApp *a, GtkWidget *btn, int target) {
     gtk_widget_add_controller(btn, ev);
 }
 
-/** @brief Switches the Layer D right-hand slider between Accent Spc (1-60 s) and Loop Swap Time (1-240 s + Hold at 241). */
+/** @brief Switches the Layer D right-hand slider between Accent Spc (1-60 s), Loop Swap (1-240 s / Hold), and Drift Len (4-60 s / Full). */
 void sync_custom_timing_ui(LabApp *a, int s) {
     if (!a || s < 0 || s >= PS_CUSTOM_SLOTS || !a->custom_spacing_sc[s]) {
         return;
     }
     int is_loop = atomic_load_explicit(&a->p->custom[s].loop, memory_order_relaxed) ? 1 : 0;
+    int is_drift = (!is_loop && atomic_load_explicit(&a->p->custom[s].on_drift, memory_order_relaxed)) ? 1 : 0;
 
     a->custom_spc_sync[s] = 1;
     if (is_loop) {
@@ -394,6 +718,20 @@ void sync_custom_timing_ui(LabApp *a, int s) {
         gtk_range_set_value(GTK_RANGE(a->custom_spacing_sc[s]), sv);
         gtk_widget_set_sensitive(a->custom_spacing_sc[s], TRUE);
         gtk_widget_set_tooltip_text(a->custom_spacing_sc[s], "Seconds between automatic playlist swaps in Loop mode (1–240 s; max = Hold)");
+    } else if (is_drift) {
+        int ab_drift = ui_any_ab_drift(a);
+        if (a->custom_spc_title[s]) {
+            gtk_label_set_text(GTK_LABEL(a->custom_spc_title[s]), "Len");
+            gtk_widget_set_tooltip_text(a->custom_spc_title[s],
+                                        "Maximum playback length per Drift Sync trigger (4–60 s; max = Full clip; requires Drift on Layer A or B)");
+        }
+        gtk_range_set_range(GTK_RANGE(a->custom_spacing_sc[s]), 4.0, 61.0);
+        gtk_range_set_increments(GTK_RANGE(a->custom_spacing_sc[s]), 1.0, 5.0);
+        double dl = (a->custom_drift_len[s] >= 4.0 && a->custom_drift_len[s] <= 61.0) ? a->custom_drift_len[s] : 61.0;
+        gtk_range_set_value(GTK_RANGE(a->custom_spacing_sc[s]), dl);
+        gtk_widget_set_sensitive(a->custom_spacing_sc[s], ab_drift ? TRUE : FALSE);
+        gtk_widget_set_tooltip_text(a->custom_spacing_sc[s],
+                                    "Maximum playback length per Drift Sync trigger (4–60 s; max = Full clip; requires Drift on Layer A or B)");
     } else {
         if (a->custom_spc_title[s]) {
             gtk_label_set_text(GTK_LABEL(a->custom_spc_title[s]), "Spc");
@@ -410,7 +748,7 @@ void sync_custom_timing_ui(LabApp *a, int s) {
     a->last_cust_spc_sig[s] = -1;
 }
 
-/** @brief Handles changes to the dual-mode Layer D timing slider (Accent Spc vs Loop Swap Time / Hold). */
+/** @brief Handles changes to the tri-mode Layer D timing slider (Accent Spc / Loop Swap / Drift Len). */
 void on_custom_timing_changed(GtkRange *range, gpointer data) {
     LabApp *a = (LabApp *)data;
     int s = find_cust_widget_idx(a->custom_spacing_sc, GTK_WIDGET(range));
@@ -424,6 +762,9 @@ void on_custom_timing_changed(GtkRange *range, gpointer data) {
             a->custom_swap_phase[s] = 0;
             atomic_store_explicit(&a->p->custom[s].swap_mute, 0, memory_order_relaxed);
         }
+    } else if (atomic_load_explicit(&a->p->custom[s].on_drift, memory_order_relaxed)) {
+        a->custom_drift_len[s] = (v < 4.0) ? 4.0 : ((v > 61.0) ? 61.0 : v);
+        atomic_store_explicit(&a->p->custom[s].drift_len, (float)a->custom_drift_len[s], memory_order_relaxed);
     } else {
         a->custom_accent_spc[s] = (v < 1.0) ? 1.0 : ((v > 60.0) ? 60.0 : v);
         atomic_store_explicit(&a->p->custom[s].spacing, (float)a->custom_accent_spc[s], memory_order_relaxed);
@@ -431,33 +772,69 @@ void on_custom_timing_changed(GtkRange *range, gpointer data) {
     a->last_cust_spc_sig[s] = -1;
 }
 
-/** @brief Toggles a Layer D1/D2 slot between spaced Accent mode (off) and continuous Loop mode (on; mutex with Drift). */
-void on_custom_loop_toggled(GtkToggleButton *btn, gpointer data) {
-    LabApp *a = (LabApp *)data;
-    int s = find_cust_widget_idx(a->custom_loop_btn, GTK_WIDGET(btn));
-    if (s < 0) {
+static const char *const CUST_LOOP_LABELS[3] = {"Loop/Sync", "Loop", "Drift Sync"};
+
+/** @brief Sets Layer D1/D2 3-state playback mode (0 = Spaced Accent, 1 = Loop, 2 = Drift Sync One-Shot). */
+void set_custom_loop_mode(LabApp *a, int s, int mode) {
+    if (!a || !a->p || s < 0 || s >= PS_CUSTOM_SLOTS) {
         return;
     }
-    int is_loop = gtk_toggle_button_get_active(btn) ? 1 : 0;
-    if (is_loop && a->custom_ondrift_btn[s] && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(a->custom_ondrift_btn[s]))) {
-        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->custom_ondrift_btn[s]), FALSE);
-    }
+    mode = (mode < 0) ? 0 : ((mode > 2) ? 2 : mode);
+    a->custom_loop_mode[s] = mode;
+    int is_loop = (mode == 1) ? 1 : 0;
+    int on_drift = (mode == 2) ? 1 : 0;
     atomic_store_explicit(&a->p->custom[s].loop, is_loop, memory_order_relaxed);
+    atomic_store_explicit(&a->p->custom[s].on_drift, on_drift, memory_order_relaxed);
+    apply_cycle_btn(a->custom_loop_btn[s], CUST_LOOP_LABELS, mode);
+    if (a->custom_loop_btn[s]) {
+        if (mode == 2) {
+            gtk_widget_add_css_class(a->custom_loop_btn[s], "qs-drift-edge");
+        } else {
+            gtk_widget_remove_css_class(a->custom_loop_btn[s], "qs-drift-edge");
+        }
+    }
     a->custom_swap_phase[s] = 0;
     atomic_store_explicit(&a->p->custom[s].swap_mute, 0, memory_order_relaxed);
-    gtk_widget_set_sensitive(a->custom_rep_drop[s], !is_loop);
+    if (a->custom_rep_drop[s]) {
+        gtk_widget_set_sensitive(a->custom_rep_drop[s], !is_loop);
+    }
     sync_custom_timing_ui(a, s);
     update_test_buttons(a);
+    a->last_cust_spc_sig[s] = -1;
+    if (on_drift && !a->config_loading && a->status_label && !atomic_load_explicit(&a->export_active, memory_order_acquire)) {
+        if (!ui_any_ab_drift(a)) {
+            set_status_kv(a, (s == 0) ? "Layer D1 Drift Sync:" : "Layer D2 Drift Sync:", "Enable Drift on Layer A or B to trigger");
+        }
+    }
 }
 
-/** @brief Applies Lead-mode key rules for slot s: pitched clips >= 3 s drive Target Key unshifted; shorter clips follow silently. */
+void on_custom_loop_clicked(GtkButton *btn, gpointer data) {
+    LabApp *a = (LabApp *)data;
+    int s = find_cust_widget_idx(a->custom_loop_btn, GTK_WIDGET(btn));
+    if (s >= 0) {
+        set_custom_loop_mode(a, s, (a->custom_loop_mode[s] + 1) % 3);
+    }
+}
+
+void on_custom_loop_rclick(GtkGestureClick *g, int n, double x, double y, gpointer data) {
+    (void)n;
+    (void)x;
+    (void)y;
+    LabApp *a = (LabApp *)data;
+    GtkWidget *w = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(g));
+    int s = find_cust_widget_idx(a->custom_loop_btn, w);
+    if (s >= 0) {
+        set_custom_loop_mode(a, s, 0);
+    }
+}
+
+/** @brief Applies Lead-mode key rules for slot s: pitched clips >= 3 s drive Target Key unshifted (without hijacking while muted); shorter clips follow
+ * silently. */
 void apply_custom_key_lead(LabApp *a, int s) {
     if (!a || !a->p || s < 0 || s >= PS_CUSTOM_SLOTS || a->custom_key_mode[s] != 2) {
         return;
     }
-    if (atomic_load_explicit(&a->p->custom[s].mute, memory_order_relaxed)) {
-        return;
-    }
+    int muted = atomic_load_explicit(&a->p->custom[s].mute, memory_order_relaxed) ? 1 : 0;
     int loaded = atomic_load_explicit(&a->p->custom[s].loaded, memory_order_acquire);
     if (!loaded) {
         atomic_store_explicit(&a->p->custom[s].key_lock, 0, memory_order_relaxed);
@@ -467,7 +844,7 @@ void apply_custom_key_lead(LabApp *a, int s) {
     double dur = ps_engine_custom_duration(a->eng, s);
     if (det_pc >= 0 && dur >= 3.0) {
         atomic_store_explicit(&a->p->custom[s].key_lock, 0, memory_order_relaxed);
-        if (a->key_drop && (int)gtk_drop_down_get_selected(GTK_DROP_DOWN(a->key_drop)) != det_pc) {
+        if (!muted && a->key_drop && (int)gtk_drop_down_get_selected(GTK_DROP_DOWN(a->key_drop)) != det_pc) {
             a->key_lead_sync = 1;
             gtk_drop_down_set_selected(GTK_DROP_DOWN(a->key_drop), (guint)det_pc);
             a->key_lead_sync = 0;
@@ -479,7 +856,45 @@ void apply_custom_key_lead(LabApp *a, int s) {
     }
 }
 
-/** @brief Sets Layer D1/D2 3-state Key mode (0 = Off, 1 = Key Follow, 2 = Lead Target Key). */
+/** @brief Cancels any pending deferred Lead handoff timer. */
+void cancel_custom_lead_commit(LabApp *a) {
+    if (!a) {
+        return;
+    }
+    if (a->lead_commit_timer_id > 0) {
+        g_source_remove(a->lead_commit_timer_id);
+        a->lead_commit_timer_id = 0;
+    }
+    a->lead_commit_slot = -1;
+}
+
+static void commit_custom_key_lead(LabApp *a, int s) {
+    if (!a || !a->p || s < 0 || s >= PS_CUSTOM_SLOTS || a->custom_key_mode[s] != 2) {
+        return;
+    }
+    int other = 1 - s;
+    if (a->custom_key_mode[other] == 2) {
+        set_custom_key_mode(a, other, 0);
+    }
+    if (a->key_auto_chk && gtk_check_button_get_active(GTK_CHECK_BUTTON(a->key_auto_chk))) {
+        a->key_lead_sync = 1;
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(a->key_auto_chk), FALSE);
+        a->key_lead_sync = 0;
+    }
+    apply_custom_key_lead(a, s);
+}
+
+static gboolean on_custom_lead_commit_timeout(gpointer data) {
+    LabApp *a = (LabApp *)data;
+    int s = a->lead_commit_slot;
+    a->lead_commit_timer_id = 0;
+    a->lead_commit_slot = -1;
+    commit_custom_key_lead(a, s);
+    return G_SOURCE_REMOVE;
+}
+
+/** @brief Sets Layer D1/D2 3-state Key mode (0 = Off, 1 = Key Follow, 2 = Lead Target Key).
+ *         Interactive clicks to Lead defer exclusive handoff for 2 s so cycling past Lead preserves the other slot's Lead. */
 void set_custom_key_mode(LabApp *a, int s, int mode) {
     if (!a || !a->p || s < 0 || s >= PS_CUSTOM_SLOTS) {
         return;
@@ -487,16 +902,8 @@ void set_custom_key_mode(LabApp *a, int s, int mode) {
     mode = (mode < 0) ? 0 : ((mode > 2) ? 2 : mode);
     a->custom_key_mode[s] = mode;
 
-    if (mode == 2) {
-        int other = 1 - s;
-        if (a->custom_key_mode[other] == 2) {
-            set_custom_key_mode(a, other, 0);
-        }
-        if (a->key_auto_chk && gtk_check_button_get_active(GTK_CHECK_BUTTON(a->key_auto_chk))) {
-            a->key_lead_sync = 1;
-            gtk_check_button_set_active(GTK_CHECK_BUTTON(a->key_auto_chk), FALSE);
-            a->key_lead_sync = 0;
-        }
+    if (mode != 2 && a->lead_commit_timer_id > 0 && a->lead_commit_slot == s) {
+        cancel_custom_lead_commit(a);
     }
 
     GtkWidget *btn = a->custom_kl_btn[s];
@@ -515,7 +922,13 @@ void set_custom_key_mode(LabApp *a, int s, int mode) {
     }
 
     if (mode == 2) {
-        apply_custom_key_lead(a, s);
+        cancel_custom_lead_commit(a);
+        if (a->config_loading) {
+            commit_custom_key_lead(a, s);
+        } else {
+            a->lead_commit_slot = s;
+            a->lead_commit_timer_id = g_timeout_add(2000, on_custom_lead_commit_timeout, a);
+        }
     } else {
         atomic_store_explicit(&a->p->custom[s].key_lock, (mode == 1) ? 1 : 0, memory_order_relaxed);
     }
@@ -603,20 +1016,6 @@ void on_custom_wide_toggled(GtkToggleButton *btn, gpointer data) {
     }
 }
 
-/** @brief Toggles Layer A/B Drift Midpoint triggering on a Layer D1/D2 slot (mutex with Loop). */
-void on_custom_ondrift_toggled(GtkToggleButton *btn, gpointer data) {
-    LabApp *a = (LabApp *)data;
-    int s = find_cust_widget_idx(a->custom_ondrift_btn, GTK_WIDGET(btn));
-    if (s >= 0) {
-        int od = gtk_toggle_button_get_active(btn) ? 1 : 0;
-        if (od && a->custom_loop_btn[s] && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(a->custom_loop_btn[s]))) {
-            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->custom_loop_btn[s]), FALSE);
-        }
-        atomic_store_explicit(&a->p->custom[s].on_drift, od, memory_order_relaxed);
-        a->last_cust_spc_sig[s] = -1;
-    }
-}
-
 void on_custom_repeats_changed(GObject *obj, GParamSpec *pspec, gpointer data) {
     (void)pspec;
     LabApp *a = (LabApp *)data;
@@ -661,14 +1060,45 @@ void clear_custom_pool(LabApp *a, int s, int rescue_bundled) {
     a->custom_pool_idx[s] = 0;
 }
 
-/** @brief Refreshes a Layer D slot's filename label (with [idx/N] prefix and full playlist tooltip when pooled). */
+/** @brief Refreshes a Layer D slot's filename label (with [idx/N] prefix, live key readout, and full playlist tooltip when pooled). */
 void update_custom_file_label(LabApp *a, int s) {
     if (!a || s < 0 || s >= PS_CUSTOM_SLOTS || !a->custom_file_label[s]) {
         return;
     }
     const char *raw = (a->custom_info_raw[s][0] != '\0') ? a->custom_info_raw[s] : "Empty";
+    char ksuf[40] = "";
+    if (a->p && a->custom_info_raw[s][0] != '\0' && atomic_load_explicit(&a->p->custom[s].loaded, memory_order_relaxed)) {
+        int det_pc = atomic_load_explicit(&a->p->custom[s].detected_pc, memory_order_relaxed);
+        int klock = atomic_load_explicit(&a->p->custom[s].key_lock, memory_order_relaxed) ? 1 : 0;
+        int tgt = atomic_load_explicit(&a->p->target_key, memory_order_relaxed) % 12;
+        if (tgt < 0) {
+            tgt += 12;
+        }
+        if (det_pc < 0) {
+            snprintf(ksuf, sizeof(ksuf), " · Atonal");
+        } else {
+            int ks = 0;
+            if (klock) {
+                ks = tgt - det_pc;
+                while (ks > 5) {
+                    ks -= 12;
+                }
+                while (ks < -6) {
+                    ks += 12;
+                }
+            }
+            if (ks != 0) {
+                snprintf(ksuf, sizeof(ksuf), " · %s → %s (%+d)", ps_note_name(det_pc), ps_note_name(tgt), ks);
+            } else {
+                snprintf(ksuf, sizeof(ksuf), " · Key: %s", ps_note_name(det_pc));
+            }
+        }
+    }
+
     if (!a->custom_pool[s] || a->custom_pool[s]->len == 0) {
-        gtk_label_set_text(GTK_LABEL(a->custom_file_label[s]), raw);
+        char lbl[320];
+        snprintf(lbl, sizeof(lbl), "%s%s", raw, ksuf);
+        gtk_label_set_text(GTK_LABEL(a->custom_file_label[s]), lbl);
         gtk_widget_set_tooltip_text(a->custom_file_label[s], (a->custom_path[s][0] != '\0') ? a->custom_path[s] : NULL);
         refresh_playlist_dialog(a, s);
         return;
@@ -686,8 +1116,8 @@ void update_custom_file_label(LabApp *a, int s) {
         a->custom_pool_idx[s] = idx;
     }
 
-    char lbl[320];
-    snprintf(lbl, sizeof(lbl), "[%d/%u] %s", idx + 1, a->custom_pool[s]->len, raw);
+    char lbl[360];
+    snprintf(lbl, sizeof(lbl), "[%d/%u] %s%s", idx + 1, a->custom_pool[s]->len, raw, ksuf);
     gtk_label_set_text(GTK_LABEL(a->custom_file_label[s]), lbl);
 
     GString *tip = g_string_new(NULL);
@@ -779,14 +1209,50 @@ void on_custom_load_clicked(GtkButton *btn, gpointer data) {
     open_playlist_dialog(a, s);
 }
 
+/** @brief Snaps the Layer A/B Pitch slider to full octaves (-12 / 0 / +12 st) while Key Lock is active. */
+static void on_pitch_changed(GtkRange *range, gpointer data) {
+    LayerUI *lu = (LayerUI *)data;
+    if (!lu || !lu->app || !lu->app->p) {
+        return;
+    }
+    if (!atomic_load_explicit(&lu->app->p->layer[lu->idx].key_lock, memory_order_relaxed)) {
+        return;
+    }
+    double v = gtk_range_get_value(range);
+    double snapped = (double)ps_effective_layer_pitch((float)v, 1);
+    if (fabs(v - snapped) > 0.01) {
+        gtk_range_set_value(range, snapped);
+    }
+}
+
 static void on_key_lock_toggled(GtkToggleButton *btn, gpointer data) {
     LayerUI *lu = (LayerUI *)data;
-    atomic_store_explicit(&lu->app->p->layer[lu->idx].key_lock, gtk_toggle_button_get_active(btn) ? 1 : 0, memory_order_relaxed);
+    int kl = gtk_toggle_button_get_active(btn) ? 1 : 0;
+    atomic_store_explicit(&lu->app->p->layer[lu->idx].key_lock, kl, memory_order_relaxed);
+    if (lu->pit_sc) {
+        gtk_range_set_increments(GTK_RANGE(lu->pit_sc), kl ? 12.0 : 1.0, kl ? 12.0 : 1.0);
+        if (kl) {
+            double v = gtk_range_get_value(GTK_RANGE(lu->pit_sc));
+            double snapped = (double)ps_effective_layer_pitch((float)v, 1);
+            if (fabs(v - snapped) > 0.01) {
+                gtk_range_set_value(GTK_RANGE(lu->pit_sc), snapped);
+            }
+        }
+    }
 }
 
 static void on_drift_toggled(GtkToggleButton *btn, gpointer data) {
     LayerUI *lu = (LayerUI *)data;
-    atomic_store_explicit(&lu->app->p->layer[lu->idx].drift_on, gtk_toggle_button_get_active(btn) ? 1 : 0, memory_order_relaxed);
+    LabApp *a = lu->app;
+    int on = gtk_toggle_button_get_active(btn) ? 1 : 0;
+    atomic_store_explicit(&a->p->layer[lu->idx].drift_on, on, memory_order_relaxed);
+    if (!on && !a->config_loading && a->status_label && !atomic_load_explicit(&a->export_active, memory_order_acquire)) {
+        int any_d_drift = ((a->custom_loop_mode[0] == 2 && atomic_load_explicit(&a->p->custom[0].loaded, memory_order_relaxed)) ||
+                           (a->custom_loop_mode[1] == 2 && atomic_load_explicit(&a->p->custom[1].loaded, memory_order_relaxed)));
+        if (!ui_any_ab_drift(a) && any_d_drift) {
+            set_status_kv(a, "Layer D Drift Sync paused:", "Enable Drift on Layer A or B to resume");
+        }
+    }
 }
 
 static void on_freeze_toggled(GtkToggleButton *btn, gpointer data) {
@@ -807,6 +1273,22 @@ static void on_pingpong_toggled(GtkToggleButton *btn, gpointer data) {
     gtk_button_set_label(GTK_BUTTON(btn), pp ? "Ping-Pong" : "Wrap");
 }
 
+static void commit_layer_ab_file(LayerUI *lu, const char *path) {
+    char info[256];
+    if (ps_engine_load_file(lu->app->eng, lu->idx, path, info, sizeof(info)) == 0) {
+        lu->app->pending_roll[lu->idx] = 0;
+        atomic_store_explicit(&lu->app->p->layer[lu->idx].swap_mute, 0, memory_order_relaxed);
+        trash_rescue_file(lu->app, lu->file_path, (lu->idx == PS_LAYER_A) ? "A" : "B");
+        g_strlcpy(lu->file_path, path, sizeof(lu->file_path));
+        remember_parent_dir((lu->idx == PS_LAYER_A) ? lu->app->last_dir_a : lu->app->last_dir_b, path);
+        gtk_label_set_text(GTK_LABEL(lu->file_label), info);
+        lu->last_pitch_sig = -1;
+        save_config(lu->app);
+    } else {
+        gtk_label_set_text(GTK_LABEL(lu->file_label), "Failed to load audio file.");
+    }
+}
+
 static void on_file_open_finish(GObject *src, GAsyncResult *res, gpointer data) {
     LayerUI *lu = (LayerUI *)data;
     GError *err = NULL;
@@ -825,19 +1307,7 @@ static void on_file_open_finish(GObject *src, GAsyncResult *res, gpointer data) 
         return;
     }
 
-    char info[256];
-    if (ps_engine_load_file(lu->app->eng, lu->idx, path, info, sizeof(info)) == 0) {
-        lu->app->pending_roll[lu->idx] = 0;
-        atomic_store_explicit(&lu->app->p->layer[lu->idx].swap_mute, 0, memory_order_relaxed);
-        trash_rescue_file(lu->app, lu->file_path, (lu->idx == PS_LAYER_A) ? "A" : "B");
-        g_strlcpy(lu->file_path, path, sizeof(lu->file_path));
-        remember_parent_dir((lu->idx == PS_LAYER_A) ? lu->app->last_dir_a : lu->app->last_dir_b, path);
-        gtk_label_set_text(GTK_LABEL(lu->file_label), info);
-        lu->last_pitch_sig = -1;
-        save_config(lu->app);
-    } else {
-        gtk_label_set_text(GTK_LABEL(lu->file_label), "Failed to load audio file.");
-    }
+    commit_layer_ab_file(lu, path);
     g_free(path);
 }
 
@@ -1379,19 +1849,7 @@ static gboolean on_layer_ab_drop(GtkDropTarget *target, const GValue *value, dou
         return FALSE;
     }
 
-    char info[256];
-    if (ps_engine_load_file(lu->app->eng, lu->idx, path, info, sizeof(info)) == 0) {
-        lu->app->pending_roll[lu->idx] = 0;
-        atomic_store_explicit(&lu->app->p->layer[lu->idx].swap_mute, 0, memory_order_relaxed);
-        trash_rescue_file(lu->app, lu->file_path, (lu->idx == PS_LAYER_A) ? "A" : "B");
-        g_strlcpy(lu->file_path, path, sizeof(lu->file_path));
-        remember_parent_dir((lu->idx == PS_LAYER_A) ? lu->app->last_dir_a : lu->app->last_dir_b, path);
-        gtk_label_set_text(GTK_LABEL(lu->file_label), info);
-        lu->last_pitch_sig = -1;
-        save_config(lu->app);
-    } else {
-        gtk_label_set_text(GTK_LABEL(lu->file_label), "Failed to load audio file.");
-    }
+    commit_layer_ab_file(lu, path);
     g_free(path);
     return TRUE;
 }
@@ -1521,7 +1979,7 @@ GtkWidget *build_layer_panel(LabApp *a, int idx) {
     lu->drift_label = gtk_label_new("--");
     gtk_widget_set_hexpand(lu->drift_label, TRUE);
     gtk_widget_set_halign(lu->drift_label, GTK_ALIGN_END);
-    gtk_widget_set_tooltip_text(lu->drift_label, "Active playing key (after Key Lock, Pitch, and Drift) and total transposition in semitones");
+    gtk_widget_set_tooltip_text(lu->drift_label, "Source key → tuned key (Key Lock / Pitch)  ·  ~ active Drift note (semitone step)");
 
     gtk_box_append(GTK_BOX(mrow), lu->mute_btn);
     gtk_box_append(GTK_BOX(mrow), lu->kl_btn);
@@ -1543,8 +2001,10 @@ GtkWidget *build_layer_panel(LabApp *a, int idx) {
     lu->str_sc = add_slider_row(grid, r++, "Stretch", 1.0, 100.0, 0.5, (double)atomic_load_explicit(&lp->stretch, memory_order_relaxed), "%.1fx", 1.0f,
                                 &lp->stretch, "Spectral time-stretch factor (1x = original speed, 100x = glacial cloud)");
     lu->pit_sc = add_slider_row(grid, r++, "Pitch", -12.0, 12.0, 1.0, 0.0, "%+.0f st", 1.0f, &lp->pitch_semi,
-                                "Manual pitch transposition in semitones (stacks with Key Lock and Drift)");
+                                "Manual pitch transposition in semitones (snaps to full octaves -12 / 0 / +12 st while Key Lock is on)");
     gtk_widget_add_css_class(lu->pit_sc, "qs-center-mark");
+    gtk_range_set_increments(GTK_RANGE(lu->pit_sc), 12.0, 12.0);
+    g_signal_connect(lu->pit_sc, "value-changed", G_CALLBACK(on_pitch_changed), lu);
     lu->ton_sc = add_slider_row(grid, r++, "Warmth", 400.0, 14000.0, 100.0, (double)atomic_load_explicit(&lp->tone_hz, memory_order_relaxed), "%.0f Hz", 1.0f,
                                 &lp->tone_hz, "Spectral low-pass cutoff — lower values yield a darker, warmer pad");
     lu->hpf_sc = add_slider_row(grid, r++, "HPF Pocket", 20.0, 1200.0, 10.0, (double)atomic_load_explicit(&lp->hpf_hz, memory_order_relaxed), "%.0f Hz", 1.0f,

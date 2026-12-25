@@ -114,7 +114,8 @@ static void on_help_wireframe_draw(GtkDrawingArea *area, cairo_t *cr, int w, int
     double h6 = avail_h - (h1 + h2 + h3 + h4 + h5);
     double y = pad;
 
-    help_draw_box(cr, pad, y, uw, h1, "1", "Top Bar  —  Play / Stop / Rec · < > Sessions · Key & Mode · VU Meter", NULL, -1.0, 0.0, 0.0, is_dark, &fg);
+    help_draw_box(cr, pad, y, uw, h1, "1", "Top Bar  —  Play / Stop / Rec · < > Sessions · Key, Mode & 440 Hz · VU Meter", NULL, -1.0, 0.0, 0.0, is_dark,
+                  &fg);
     y += h1 + gap;
 
     help_draw_box(cr, pad, y, half, h2, "2", "Layer A — Base / Bed", "Stretched foundation pad & tone sliders", 0.35, 0.59, 0.85, is_dark, &fg);
@@ -122,7 +123,7 @@ static void on_help_wireframe_draw(GtkDrawingArea *area, cairo_t *cr, int w, int
                   &fg);
     y += h2 + gap;
 
-    help_draw_box(cr, pad, y, uw, h3, "3", "Layer C  —  Weather Beds (Soft Rain · Ocean Waves · Running Creek)", NULL, 0.32, 0.64, 0.65, is_dark, &fg);
+    help_draw_box(cr, pad, y, uw, h3, "3", "Layer C  —  Atmospheric Beds (Rain · Waves · Creek · Rhythm)", NULL, 0.32, 0.64, 0.65, is_dark, &fg);
     y += h3 + gap;
 
     help_draw_box(cr, pad, y, uw, h4, "4", "Layers D & E — Custom Samples & Built-in Accents",
@@ -138,7 +139,8 @@ static void on_help_wireframe_draw(GtkDrawingArea *area, cairo_t *cr, int w, int
                   &fg);
     y += h5 + gap;
 
-    help_draw_box(cr, pad, y, uw, h6, "6", "Bottom Bars  —  Sample Banks · Roll / Auto · Export · Sessions & Settings", NULL, -1.0, 0.0, 0.0, is_dark, &fg);
+    help_draw_box(cr, pad, y, uw, h6, "6", "Bottom Bars  —  Sample Banks · Roll / Auto Roll · Export · Sessions & Settings", NULL, -1.0, 0.0, 0.0, is_dark,
+                  &fg);
 }
 
 /** @brief Appends text to a GtkTextBuffer with an optional named Pango style tag. */
@@ -246,8 +248,8 @@ void on_help_clicked(GtkButton *btn, gpointer data) {
     help_append(b1, "sec", "THE 6 AREAS OF QSCAPES\n");
     help_append(b1, "b", "• [1] Top Bar: ");
     help_append(b1, NULL,
-                "Start/stop playback, record live audio, step through saved sessions (< >), choose the overall musical Key & Mode, and watch the stereo "
-                "volume meter.\n");
+                "Start/stop playback, record live audio, step through saved sessions (< >), choose the overall musical Key, Mode & Reference A (Hz), and watch "
+                "the stereo volume meter.\n");
     help_append(b1, "b", "• [2] Layers A & B: ");
     help_append(b1, NULL, "Your two main stretched sound layers. Layer A forms the steady foundation; Layer B adds movement and shimmer on top.\n");
     help_append(b1, "b", "• [3] Layer C (Weather Beds): ");
@@ -265,13 +267,13 @@ void on_help_clicked(GtkButton *btn, gpointer data) {
     help_append(b1, "b", "amber");
     help_append(b1, NULL, " for Key / Lead / Scale Filter, ");
     help_append(b1, "b", "blue");
-    help_append(b1, NULL, " for Motion (Freeze, Drift, Loop, Auto, Randomize), ");
+    help_append(b1, NULL, " for Motion (Freeze, Drift, Loop, Auto Roll, Randomize), ");
     help_append(b1, "b", "purple");
     help_append(b1, NULL, " for FX / Rev / R+D / Wide, ");
     help_append(b1, "b", "teal");
     help_append(b1, NULL, " for Weather Beds, and ");
     help_append(b1, "b", "orange");
-    help_append(b1, NULL, " for Solo.\n\n");
+    help_append(b1, NULL, " for Solo. Buttons with a bold inner border are multi-state cycle buttons (left-click cycles modes; right-click turns Off).\n\n");
 
     help_append(b1, "sec", "HOW KEY, MODE & DRIFT SHAPE YOUR SOUNDSCAPE\n");
     help_append(b1, "b", "• Key (e.g. A, D, G in [1]): ");
@@ -284,11 +286,17 @@ void on_help_clicked(GtkButton *btn, gpointer data) {
     help_append(b1, NULL,
                 "Sets the emotional flavour of the soundscape: Major feels bright and open, Natural Minor feels calm and introspective, Dorian feels airy and "
                 "mystical, and Phrygian feels darker and exotic. Mode controls which notes Drift and the built-in chimes are allowed to step to.\n");
-    help_append(b1, "b", "• Drift (on Layer A/B and Layer D/E): ");
+    help_append(b1, "b", "• Reference A (440 Hz in [1]): ");
+    help_append(b1, NULL,
+                "Sets the concert pitch reference (415.0–466.0 Hz, saved per session; right-click to reset to 440 Hz). Useful when working with samples or "
+                "drones tuned away from A=440 (such as 432 Hz, 444 Hz, or 174 Hz): it scales Layer E chimes, the Scale Filter grid, and root key detection to "
+                "match without altering your loaded audio.\n");
+    help_append(b1, "b", "• Drift (on Layer A/B) & Drift Sync (on Layer D): ");
     help_append(b1, NULL,
                 "Without Drift, a stretched pad stays on one note forever. Turning on Drift on Layer A or B tells QScapes to slowly glide to another musical "
-                "note in your chosen Key & Mode every Drift Hold seconds — creating the feeling of slow, endless chord changes. Turning on Drift on a Layer D "
-                "or E sound syncs its triggers to those exact chord shifts so the whole composition breathes together.\n\n");
+                "note in your chosen Key & Mode every Drift Hold seconds — creating the feeling of slow, endless chord changes. Cycling Layer D's Loop/Sync "
+                "button to Drift Sync triggers its One-Shot clip halfway through each Layer A/B Drift Hold, while built-in Layer E chimes automatically stay "
+                "harmonically aligned with those shifts.\n\n");
 
     help_append(b1, "i",
                 "New to audio terms like Warmth, HPF Pocket, Shimmer, or Dissolve? Open the Glossary tab at the right for plain-English explanations. "
@@ -321,16 +329,15 @@ void on_help_clicked(GtkButton *btn, gpointer data) {
     help_append(b2, NULL, "Reset trim markers back to the full file.\n\n");
 
     help_append(b2, "sec", "HOW KEY LOCK, DRIFT & THE KEY READOUT WORK [1] + [2]\n");
-    help_append(b2, NULL, "This is the easiest thing to misread at first, so here is how the two key labels relate:\n");
-    help_append(b2, "b", "• Next to the filename (e.g. Key: G): ");
-    help_append(b2, NULL, "The original musical pitch QScapes detected inside that audio file. It never changes.\n");
-    help_append(b2, "b", "• To the right of the Drift button (e.g. F -2st or C +5st): ");
-    help_append(b2, NULL, "The actual note you are hearing right now, followed by the total shift in half-steps (semitones) from the original file.\n");
+    help_append(b2, "b", "• Key Readout (to the right of Drift, e.g. E → F# (+2) or E → F# ~ C# (-5)): ");
+    help_append(b2, NULL,
+                "The arrow (→) shows Key Lock / Pitch retuning from the file's root to the tuned key, while the tilde (~) shows any active Pitch Drift step "
+                "separately so you can always see at a glance that Key Lock is holding your home key.\n");
     help_append(b2, "i", "Example: ");
     help_append(b2, NULL,
-                "Suppose the Key in the top bar [1] is F, and Layer B holds a file in G. With Key Lock on, QScapes shifts G down 2 steps to match F — "
-                "so the readout shows F -2st. If Drift is also on, Layer B slowly steps to other notes in your chosen Mode (for example +7 steps up to C, "
-                "making the readout show C +5st). Non-musical sounds like wind or noise show Atonal and are left unshifted.\n\n");
+                "Suppose the Key in the top bar [1] is F#, and Layer B holds a file in E. With Key Lock on, QScapes shifts E up 2 steps to F# — so the "
+                "readout shows E → F# (+2). When Drift is also on and steps to the 5th below (-5 st, C#), the readout shows E → F# ~ C# (-5). Non-musical "
+                "sounds like wind or noise show Atonal and are left unshifted.\n\n");
 
     help_append(b2, "sec", "BUTTONS & SLIDERS [2]\n");
     help_append(b2, "b", "• Mute / Key Lock / ❄ Freeze: ");
@@ -342,21 +349,30 @@ void on_help_clicked(GtkButton *btn, gpointer data) {
                 "Ping-Pong bounces smoothly back and forth at the ends; Wrap crossfades back to the start; Drift slowly glides through the active Mode.\n");
     help_append(b2, "b", "• Stretch & Pitch: ");
     help_append(b2, NULL,
-                "Higher Stretch moves through the file more slowly, turning brief moments into long, smooth clouds. Pitch shifts manually and stacks "
-                "with Key Lock and Drift.\n");
+                "Higher Stretch moves through the file more slowly, turning brief moments into long, smooth clouds. Pitch shifts freely in semitones when "
+                "Key Lock is off, or snaps strictly to full octaves (-12 / 0 / +12 st) while Key Lock is on so the layer never goes out of key.\n");
     help_append(b2, "b", "• Shimmer / Fifth (+5th) / Sub (-Oct): ");
     help_append(b2, NULL,
                 "Shimmer adds a higher octave for sparkle; Fifth adds a musical fifth for organ/choir richness; Sub adds a lower octave for deep warmth.\n");
 
     GtkTextBuffer *b3 = help_make_page(stack, "layers_cd", "Layers C, D & E");
-    help_append(b3, "sec", "LAYER C — WEATHER BEDS [3]\n");
+    help_append(b3, "sec", "LAYER C — WEATHER & RHYTHM BEDS [3]\n");
     help_append(b3, NULL,
-                "Weather Beds create continuous background sounds that can be mixed with your other layers. Choose between Soft Rain, Ocean Waves, and "
-                "Running Creek — generated live with no audio files needed.\n");
+                "Weather Beds create continuous background sounds with slow organic swells that automatically tuck softly beneath active music and bloom "
+                "forward during quiet sections or breakdowns. Choose between Rain, Waves, Creek, and tempo-synced Rhythm — generated live with no audio "
+                "files needed.\n");
     help_append(b3, "b", "• Left-Click (Cycle Variants): ");
     help_append(b3, NULL,
-                "Soft Rain (1: Drizzle / 2: Warm Roof), Ocean Waves (1: Surf / 2: Deep Swell), and Running Creek (1: Forest / 2: Mountain Brook). Click "
-                "again to turn off.\n");
+                "Rain (1: Drizzle / 2: Warm Roof), Waves (1: Surf / 2: Deep Swell), Creek (1: Forest / 2: Mountain Brook), and Rhythm (split 5/5 bank). "
+                "Click the left half of Rhythm (teal edge) to cycle Digital synths (Ride / Hi-Hat / Shaker / Groove / Pulse / Off), or the right half "
+                "(amber edge) to cycle embedded Analog loops (Tribal / Space / Jazz / Swing / Brushes / Off).\n");
+    help_append(b3, "b", "• Rhythm Sync Source (Auto / D1 / D2 / Free) & Tempo Nudge (< | >): ");
+    help_append(b3, NULL,
+                "Choose what Rhythm locks to: Auto (D1/D2 rhythmic loops), D1 only, D2 only, or Free (runs on its own steady internal tempo with gentle "
+                "organic breathing, independent of Layer D; right-click jumps back to Auto). Locked tempos hold steadily across ambient clips or Rest "
+                "breakdowns, and volume gently dips on quiet passages instead of cutting out. When free-running, < and > nudge your baseline tempo in 5% "
+                "steps (30–240 BPM). When locked to D1 or D2 (shown as ·D1 / ·D2 "
+                "above < | >), < and > switch cleanly between ½×, 1×, and 2× without disturbing your free-run nudge. Click | to reset the active mode.\n");
     help_append(b3, "b", "• Right-Click: ");
     help_append(b3, NULL, "Jump straight to Off.\n\n");
 
@@ -374,16 +390,17 @@ void on_help_clicked(GtkButton *btn, gpointer data) {
                 "Plays your clip in full (capped at 12 seconds) with 1x–3x repeats, then waits Spc (1–60 s) of quiet gap before the next trigger — "
                 "useful for chimes, bird calls, or short phrases. For playlists of 2+ clips, QScapes silently queues the next clip during the quiet gap "
                 "so each clip plays once in turn (or shuffled when Rnd + List is active).\n");
-    help_append(b3, "b", "• Loop Mode (Loop on): ");
+    help_append(b3, "b", "• Loop/Sync (3-State Mode Button): ");
     help_append(b3, NULL,
-                "Plays your clip continuously with a smooth equal-power loop crossfade — useful for drum grooves, pulses, or ambient textures. "
-                "For playlists of 2+ clips, the right-hand slider becomes Swap (1–240 s) to advance automatically (sequential unless Rnd + List is active); "
-                "drag it all the way right to Hold to stay on the current clip. At Swap >= 10 s, QScapes finishes the current loop, fades into an "
-                "automatic ambient breakdown (Rest), and blooms the next clip in aligned with Pitch Drift when active.\n");
-    help_append(b3, "b", "• Drift (Layer D Midpoint): ");
-    help_append(b3, NULL,
-                "Mutually exclusive with Loop. Triggers One-Shot clips halfway through Layer A/B's Drift Hold (keeping Layer D separated from "
-                "Layer E's chord-change strikes). Disables Spc while A/B Drift is active, and falls back to Spc automatically when A/B Drift is off.\n");
+                "Left-click cycles Off (Loop/Sync) → Loop → Drift Sync (right-click returns to Off). "
+                "When unlit (Accent mode), your clip plays in full (capped at 12 seconds) with 1x–3x repeats, then waits Spc (1–60 s) of quiet gap before "
+                "the next trigger — playlists of 2+ clips silently queue the next clip during the gap (or shuffle when Rnd + List is active). "
+                "In Loop mode, your clip plays continuously with a smooth equal-power crossfade and the right-hand slider becomes Swap (1–240 s, or Hold at "
+                "max); at Swap >= 10 s, playlists finish the loop, fade into an automatic ambient breakdown (Rest), and bloom the next clip in aligned with "
+                "Pitch Drift when active. "
+                "In Drift Sync mode, One-Shot clips sync strictly to Layer A/B's Drift Midpoint (never piling up if a phrase is still playing), and the "
+                "right-hand slider becomes Len (4–60 s, or Full at max) to control how long each phrase plays before fading out. If both Layer A and B Drift "
+                "are off, the Len slider dims and displays Wait A/B until you enable Drift on Layer A or B.\n");
     help_append(b3, "b", "• Wide (Stereo Expander): ");
     help_append(
         b3, NULL,
@@ -404,14 +421,13 @@ void on_help_clicked(GtkButton *btn, gpointer data) {
         "Left-click cycles through 3 sound styles from low to high pitch (e.g. Temple / Bronze / Glass Bell) and Off. Right-click turns it straight Off.\n");
     help_append(b3, "b", "• ♪ Test: ");
     help_append(b3, NULL, "Strikes the sound right now (even while paused) so you can set its volume immediately.\n");
-    help_append(b3, "b", "• FX / Drift / Auto / 1x–3x: ");
+    help_append(b3, "b", "• FX & 1x–3x: ");
     help_append(b3, NULL,
-                "FX cycles Off (dry) / Rev (Hall Reverb) / R+D (Hall Reverb + Ping-Pong Delay; right-click for Off). Drift triggers strictly one "
-                "Drift-enabled Layer E voice whenever Layer A or B steps to a new Drift pitch (preventing Bell/Thunder collisions), locks its notes to "
-                "consonant intervals (unison, fifth, or octave) of the active bed, and disables its Spc slider (falls back to Spc when A/B Drift is off). "
-                "Auto cycles through styles 1–3 while playing. 1x–3x chooses how many fading strikes play per trigger.\n");
+                "FX cycles Off (dry) / Rev (Hall Reverb) / R+D (Hall Reverb + Ping-Pong Delay; right-click for Off). 1x–3x chooses how many fading strikes "
+                "play per trigger. Built-in chimes automatically lock to consonant intervals (unison, fifth, or octave) of your Target/Lead Key and any active "
+                "Layer A/B Drift so they blend cleanly without clashing.\n");
     help_append(b3, "b", "• Lvl & Spc: ");
-    help_append(b3, NULL, "Volume and average seconds between triggers (shows a live count-up while playing, or Drift when locked to A/B Drift).\n\n");
+    help_append(b3, NULL, "Volume and average seconds between triggers (shows a live count-up while playing).\n\n");
 
     help_append(b3, "sec", "SHARED LAYER D & E TONE [4]\n");
     help_append(b3, "b", "• Dissolve Send & Warmth / Tone: ");
@@ -457,9 +473,8 @@ void on_help_clicked(GtkButton *btn, gpointer data) {
     help_append(b4, "mono",
                 "• Mode Auto  [1]  Every 1.0 min    Steps scale modes (defers to D Rest if pitched loop active)\n"
                 "• Key Auto   [1]  Every 1.5 min    Moves Key by fifths (defers to D Rest if pitched loop active)\n"
-                "• Master Auto[6]  2.5m B / 4.0m A  Pitch-aware Bank A/B swaps with 18 s spacing guard\n"
-                "• D1/D2 Pool [4]  Spc / Swap       One-Shot: next clip after Spc gap · Loop: Swap or Hold\n"
-                "• E1–E4 Auto [4]  ~1.8–2.8 min     Cycles Bell/Bowl/Sparkle/Thunder styles\n");
+                "• Auto Roll  [6]  2.5m B / 4.0m A  Pitch-aware Bank A/B swaps with 18 s spacing guard\n"
+                "• D1/D2 Pool [4]  Spc / Swap       One-Shot: next clip after Spc gap · Loop: Swap or Hold\n");
 
     GtkTextBuffer *b5 = help_make_page(stack, "banks_rec", "Banks, Rec & Tips");
     help_append(b5, "sec", "SAMPLE BANKS & ROLL [6]\n");
@@ -485,7 +500,7 @@ void on_help_clicked(GtkButton *btn, gpointer data) {
     help_append(b5, "b", "• Offline Export (Export...) [6]: ");
     help_append(b5, NULL,
                 "Creates the finished audio file faster than real time — following your Layer D1/D2 playlists, Loop Swaps, Rest breakdowns, "
-                "Lead key changes, and Layer E Auto rotation so it matches a live recording. Use Length in [6] to choose a 1–15 min output track "
+                "and Lead key changes so it matches a live recording. Use Length in [6] to choose a 1–15 min output track "
                 "duration (0 defaults to 3 min), as either a 3s Fade song or a 4s Seamless loop in 24-bit FLAC or WAV. Saving a FLAC also creates "
                 "a companion 320 kbps MP3 in the background when ffmpeg is installed.\n\n");
 
@@ -524,7 +539,8 @@ void on_help_clicked(GtkButton *btn, gpointer data) {
     help_append(b5, NULL, "Open / Close Help & Guide (Esc also stops active playback/recording in the main window, or unselects/closes in Playlist & Trash)\n");
     help_append(b5, "b", "• Right-Click: ");
     help_append(b5, NULL,
-                "Instant Off on Weather, Layer E voice, Layer D Key/Lead, Layer D/E FX, and Randomize buttons; set Start/End trim on Playhead bars\n");
+                "Instant Off on any bold-edged cycle button (Weather, Layer E voice, Layer D Key/Lead, Layer D Loop/Sync, Layer D/E FX, and Randomize); "
+                "set Start/End trim on Playhead bars\n");
     help_append(b5, "b", "• Hover: ");
     help_append(b5, NULL, "Rest your mouse over any button or slider for a quick reminder of what it does.\n");
 
@@ -543,7 +559,7 @@ void on_help_clicked(GtkButton *btn, gpointer data) {
     help_append(b6, "b", "• Drift (Pitch Drift): ");
     help_append(b6, NULL,
                 "Slowly moves a layer's pitch through musical notes that fit your chosen Key & Mode, turning a single steady drone into gentle, evolving "
-                "chord changes. On Layers D & E, turning on Drift syncs their chimes or clip swaps to those shifts.\n");
+                "chord changes. On Layer D, setting Loop/Sync to Drift Sync triggers its One-Shot clip at the midpoint of Layer A/B's Drift Hold.\n");
     help_append(b6, "b", "• HPF Pocket (High-Pass Filter): ");
     help_append(b6, NULL,
                 "Trims away deep bass frequencies from a layer. Raising it on Layer B clears space in the low end so Layer A — or a live guitar or bass — "
@@ -563,6 +579,10 @@ void on_help_clicked(GtkButton *btn, gpointer data) {
     help_append(b6, NULL,
                 "QScapes listens to how dark or bright your stretched pads are right now. Mood Follow uses that reading to gently open or soften your tone "
                 "and space effects automatically, while the 3D Mood Cloud visualizes it (indigo = dark, amber/red = bright) and pulses softly with beats.\n");
+    help_append(b6, "b", "• Reference A (Hz): ");
+    help_append(b6, NULL,
+                "The tuning anchor (concert pitch A4, standard 440.0 Hz) used to align Layer E chimes, the Scale Filter, and root key detection with "
+                "non-440 Hz recordings (such as 432 Hz or 444 Hz).\n");
     help_append(b6, "b", "• Reverb & Delay (Post-Cloud Space): ");
     help_append(b6, NULL,
                 "Reverb adds the spacious ambience of a large hall; Delay adds gentle left-to-right echoes. Space Tone controls whether those tails sound "
@@ -599,7 +619,7 @@ void on_help_clicked(GtkButton *btn, gpointer data) {
     gtk_box_append(GTK_BOX(vbox), card);
 
     GtkWidget *brow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    GtkWidget *credit = gtk_label_new("QScapes © 2026 Rob Wijhenke  ·  Spectral stretching inspired by PaulStretch");
+    GtkWidget *credit = gtk_label_new("QScapes © 2026 Rob Wijhenke");
     gtk_widget_set_halign(credit, GTK_ALIGN_START);
     gtk_widget_set_hexpand(credit, TRUE);
     gtk_widget_set_opacity(credit, 0.72);

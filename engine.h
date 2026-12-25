@@ -15,6 +15,10 @@
 #define PS_LAYER_B 1
 #define PS_LAYER_COUNT 2
 
+#define PS_RHYTHM_DIGITAL_COUNT 5
+#define PS_RHYTHM_ANALOG_COUNT 5
+#define PS_RHYTHM_TOTAL_COUNT (PS_RHYTHM_DIGITAL_COUNT + PS_RHYTHM_ANALOG_COUNT)
+
 typedef struct PsEngine PsEngine;
 
 /** @brief Available FFT window sizes (power of 2; hop = window / 2). */
@@ -63,9 +67,9 @@ typedef enum {
 
 /** @brief Lock-free parameters for a single independent Layer D1 procedural voice. */
 typedef struct {
-    _Atomic int enabled;    /**< 1 = voice active */
-    _Atomic int fx;         /**< 0 = Off, 1 = Reverb only, 2 = Reverb + Delay */
-    _Atomic int on_drift;   /**< 1 = trigger on Layer A/B pitch-drift shifts */
+    _Atomic int enabled;      /**< 1 = voice active */
+    _Atomic int fx;           /**< 0 = Off, 1 = Reverb only, 2 = Reverb + Delay */
+    _Atomic int on_drift;     /**< 1 = trigger on Layer A/B pitch-drift shifts */
     _Atomic int repeats;      /**< Strikes per trigger 1 .. 3 (ignored on Thunder) */
     _Atomic int trig;         /**< UI -> RT manual test strike trigger (1 = strike now) */
     _Atomic float level;      /**< Voice gain 0.0 .. 1.0 */
@@ -86,6 +90,7 @@ typedef struct {
     _Atomic int on_drift;            /**< 1 = trigger One-Shot on Layer A/B Drift Midpoint (mutex with loop) */
     _Atomic int repeats;             /**< Strikes per trigger 1 .. 3 (Accent mode) */
     _Atomic float spacing;           /**< Auto-trigger quiet gap 1.0 .. 60.0 s (Accent mode) */
+    _Atomic float drift_len;         /**< Max clip playback length 4.0 .. 60.0 s in Drift mode (>60 = Full) */
     _Atomic float level;             /**< Custom sample gain 0.0 .. 1.0 */
     _Atomic int loaded;              /**< 1 if a custom sample is loaded */
     _Atomic int detected_pc;         /**< Detected root pitch class (0..11) or -1 */
@@ -136,12 +141,13 @@ typedef struct {
     _Atomic int win_idx;          /**< PsWinSize (0..1) */
     _Atomic int target_key;       /**< Target guitar key pitch class (0..11, 0=C, 9=A) */
     _Atomic int key_auto;         /**< 1 = auto-rotate Target Key over time */
-    _Atomic int scale_mode; /**< PsScaleMode (0..6) */
-    _Atomic int mode_auto; /**< 1 = auto-rotate Scale Mode over time */
-    _Atomic int modal_sieve; /**< 1 = boost in-scale FFT bins & attenuate out-of-scale bins */
-    _Atomic int randomize; /**< 0 = Off, 1 = organic random timing/drift/swells, 2 = + shuffle Layer D playlists */
-    _Atomic float balance; /**< -1.0=Layer A only .. 0.0=Equal .. +1.0=Layer B only */
-    _Atomic float breathe; /**< Organic slow cross-breathing depth 0.0 .. 1.0 */
+    _Atomic int scale_mode;       /**< PsScaleMode (0..6) */
+    _Atomic int mode_auto;        /**< 1 = auto-rotate Scale Mode over time */
+    _Atomic int modal_sieve;      /**< 1 = boost in-scale FFT bins & attenuate out-of-scale bins */
+    _Atomic float ref_a_hz;       /**< Concert pitch reference A4 in Hz (415.0 .. 466.0, default 440.0) */
+    _Atomic int randomize;        /**< 0 = Off, 1 = organic random timing/drift/swells, 2 = + shuffle Layer D playlists */
+    _Atomic float balance;        /**< -1.0=Layer A only .. 0.0=Equal .. +1.0=Layer B only */
+    _Atomic float breathe;        /**< Organic slow cross-breathing depth 0.0 .. 1.0 */
     _Atomic float tone_lfo;       /**< Slow LFO warmth filter sweep depth 0.0 .. 1.0 */
     _Atomic float swell_b;        /**< Layer B pre-FX bloom/gap swell depth 0.0 .. 1.0 */
     _Atomic float drift_hold_sec; /**< Hold duration per pitch-drift step (10.0 .. 60.0 s) */
@@ -154,22 +160,26 @@ typedef struct {
     _Atomic float rev_decay;   /**< Hall Reverb tail length 0.0 .. 1.0 */
     _Atomic float dly_mix;     /**< Ping-Pong Delay wet return 0.0 .. 1.0 */
     _Atomic float dly_time_ms; /**< Ambient delay time 120.0 .. 1200.0 ms */
-    _Atomic float dly_fb; /**< Delay feedback 0.0 .. 0.82 */
-    _Atomic float space_tone; /**< Post-Cloud Reverb/Delay damping tone 0.0 (dark) .. 1.0 (bright) */
+    _Atomic float dly_fb;      /**< Delay feedback 0.0 .. 0.82 */
+    _Atomic float space_tone;  /**< Post-Cloud Reverb/Delay damping tone 0.0 (dark) .. 1.0 (bright) */
 
     /* Layer C — Independent Atmospheric Beds (Unstretched) */
-    /**< 1 = Soft Rain active */
-    _Atomic int rain_on; /**< 1 = Soft Rain active */
-    _Atomic float rain_level; /**< Soft Rain gain 0.0 .. 1.0 */
-    _Atomic int waves_on; /**< 1 = Ocean Waves active */
-    _Atomic float waves_level; /**< Ocean Waves gain 0.0 .. 1.0 */
-    _Atomic int creek_on; /**< 1 = Running Creek active */
-    _Atomic float creek_level; /**< Running Creek gain 0.0 .. 1.0 */
+    _Atomic int rain_on;           /**< 1 = Soft Rain active */
+    _Atomic float rain_level;      /**< Soft Rain gain 0.0 .. 1.0 */
+    _Atomic int waves_on;          /**< 1 = Ocean Waves active */
+    _Atomic float waves_level;     /**< Ocean Waves gain 0.0 .. 1.0 */
+    _Atomic int creek_on;          /**< 1 = Running Creek active */
+    _Atomic float creek_level;     /**< Running Creek gain 0.0 .. 1.0 */
+    _Atomic int cymbal_on;         /**< 0 = Off, 1..5 = Digital (Ride/Hi-Hat/Shaker/Groove/Pulse), 6..10 = Analog loops */
+    _Atomic float cymbal_level;    /**< Rhythm / Cymbals bed gain 0.0 .. 1.0 */
+    _Atomic int cymbal_nudge;      /**< Free-run tempo nudge (-16..+16 = multiplicative 5% steps, 30..240 BPM) */
+    _Atomic int cymbal_sync_ratio; /**< Synced D1/D2 tempo ratio (-1 = half, 0 = auto 1x, +1 = double) */
+    _Atomic int cymbal_sync_mode;  /**< Rhythm sync source: 0 = Auto (D1/D2), 1 = D1 only, 2 = D2 only, 3 = Free */
 
     /* Layer D1 — Melodic Accent (Distant Bell / Singing Bowl) */
     PsMelVoiceParams mel_voice[PS_MEL_VOICE_COUNT]; /**< Independent Layer D1 voices (Bell, Bowl, Sparkle, Thunder) */
-    _Atomic float layer_d_dissolve; /**< Layer D -> Cloud Smear / Dissolve send 0.0 .. 1.0 */
-    _Atomic float layer_d_tone_hz; /**< Layer D stereo 1-pole LP warmth 400 .. 14000 Hz */
+    _Atomic float layer_d_dissolve;                 /**< Layer D -> Cloud Smear / Dissolve send 0.0 .. 1.0 */
+    _Atomic float layer_d_tone_hz;                  /**< Layer D stereo 1-pole LP warmth 400 .. 14000 Hz */
 
     /* Layer D2 — Custom Unstretched Sample (Accent or Loop) */
     PsCustomParams custom[PS_CUSTOM_SLOTS]; /**< Independent Layer D2 & D3 external sample slots */
@@ -182,12 +192,16 @@ typedef struct {
     PsLayerParams layer[PS_LAYER_COUNT];
 
     /* RT -> UI telemetry */
-    _Atomic float ui_peak_l;     /**< Output peak L 0.0 .. 1.0 */
-    _Atomic float ui_peak_r;     /**< Output peak R 0.0 .. 1.0 */
-    _Atomic float ui_rms_l;      /**< Output RMS L 0.0 .. 1.0 */
-    _Atomic float ui_rms_r;      /**< Output RMS R 0.0 .. 1.0 */
-    _Atomic float ui_mood;       /**< Smoothed pre-shaping spectral mood 0.0 (dark) .. 1.0 (bright) */
-    _Atomic float ui_beat_pulse; /**< Non-stretched Layer D/E transient beat pulse 0.0 .. 1.0 */
+    _Atomic float ui_peak_l;          /**< Output peak L 0.0 .. 1.0 */
+    _Atomic float ui_peak_r;          /**< Output peak R 0.0 .. 1.0 */
+    _Atomic float ui_rms_l;           /**< Output RMS L 0.0 .. 1.0 */
+    _Atomic float ui_rms_r;           /**< Output RMS R 0.0 .. 1.0 */
+    _Atomic float ui_mood;            /**< Smoothed pre-shaping spectral mood 0.0 (dark) .. 1.0 (bright) */
+    _Atomic float ui_beat_pulse;      /**< Non-stretched Layer D/E transient beat pulse 0.0 .. 1.0 */
+    _Atomic float ui_cymbal_bpm;      /**< Active Rhythm tempo in BPM */
+    _Atomic float ui_cymbal_base_bpm; /**< Active Rhythm base/held BPM (0.0 = mode ambient default) */
+    _Atomic int ui_cymbal_src;        /**< Rhythm sync source: 0 = Ambient feel, 1 = D1, 2 = D2 */
+    _Atomic int ui_cymbal_ratio;      /**< Applied synced ratio: -1 = half, 0 = 1x/auto, +1 = double */
 } PsParams;
 
 /**
@@ -329,5 +343,20 @@ const char *ps_note_name(int pc);
  * @brief Computes crest-aware ambient breakdown (Rest) duration in seconds for a Layer D Loop swap.
  */
 double ps_calc_loop_rest_sec(double swap_int_sec, double clip_dur_sec, float crest);
+
+/**
+ * @brief Clamps manual layer pitch to [-12..+12] st, snapping to full octaves (-12 / 0 / +12) when Key Lock is active.
+ */
+static inline float ps_effective_layer_pitch(float pitch_semi, int key_lock) {
+    if (pitch_semi < -12.0f) {
+        pitch_semi = -12.0f;
+    } else if (pitch_semi > 12.0f) {
+        pitch_semi = 12.0f;
+    }
+    if (key_lock) {
+        return (pitch_semi <= -6.0f) ? -12.0f : ((pitch_semi >= 6.0f) ? 12.0f : 0.0f);
+    }
+    return pitch_semi;
+}
 
 #endif

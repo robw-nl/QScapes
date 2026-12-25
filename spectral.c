@@ -38,6 +38,7 @@ int ps_detect_root_pitch(PsEngine *eng, const float *sl, const float *sr_buf, ui
     int num_segs = (frames > (uint64_t)N) ? 4 : 1;
     double bin_hz = sr / (double)N;
     int bins = N / 2 + 1;
+    double ref_a = (double)ps_clampf(atomic_load_explicit(&eng->params.ref_a_hz, memory_order_relaxed), 415.0f, 466.0f);
 
     for (int s = 0; s < num_segs; s++) {
         uint64_t start = 0;
@@ -62,7 +63,7 @@ int ps_detect_root_pitch(PsEngine *eng, const float *sl, const float *sr_buf, ui
             }
             double mag2 = spec[k][0] * spec[k][0] + spec[k][1] * spec[k][1];
             double weight = 1.0 / (1.0 + hz / 600.0);
-            double midi = 69.0 + 12.0 * log2(hz / 440.0);
+            double midi = 69.0 + 12.0 * log2(hz / ref_a);
             int pc = ((int)llround(midi)) % 12;
             if (pc < 0) {
                 pc += 12;
@@ -97,11 +98,12 @@ int ps_detect_root_pitch(PsEngine *eng, const float *sl, const float *sr_buf, ui
 
 /** @brief Applies Spectral Warmth, HPF Pocket, band-limited Shimmer/+5th/Sub harmonics, post-harmonic Modal Sieve, and L/R phase randomization. */
 void ps_spectral_shape_and_rand(fftw_complex *spec_l, fftw_complex *spec_r, double *mag_l, double *mag_r, int bins, double bin_hz, float tone_hz, float hpf_hz,
-                                int modal_sieve, int target_key, uint16_t scale_mask, float shimmer, float fifth, float sub_oct, uint32_t *rng) {
+                                int modal_sieve, int target_key, uint16_t scale_mask, float ref_a_hz, float shimmer, float fifth, float sub_oct, uint32_t *rng) {
     int use_hpf = (hpf_hz > 25.0f);
     double hpf2 = (double)hpf_hz * (double)hpf_hz;
     double sub_hpf = (hpf_hz > 42.0f) ? (double)hpf_hz : 42.0;
     double sub_hpf2 = sub_hpf * sub_hpf;
+    double ref_a = (ref_a_hz >= 415.0f && ref_a_hz <= 466.0f) ? (double)ref_a_hz : 440.0;
 
     for (int k = 0; k < bins; k++) {
         double ml = hypot(spec_l[k][0], spec_l[k][1]);
@@ -151,7 +153,7 @@ void ps_spectral_shape_and_rand(fftw_complex *spec_l, fftw_complex *spec_r, doub
             mr += mag_r[k * 2] * sg;
         }
         if (modal_sieve && hz >= 55.0 && hz <= 5200.0) {
-            double midi = 69.0 + 12.0 * log2(hz / 440.0);
+            double midi = 69.0 + 12.0 * log2(hz / ref_a);
             int semi = (int)llround(midi);
             double dist = fabs(midi - (double)semi);
             int rel_pc = (semi - target_key) % 12;
@@ -339,8 +341,8 @@ static float ps_spectral_measure_mood(const fftw_complex *spec_l, const fftw_com
 void ps_spectral_synth_hop(PsLayerWorker *w, fftw_plan fwd_l, fftw_plan fwd_r, fftw_plan inv_l, fftw_plan inv_r, fftw_complex *spec_l, fftw_complex *spec_r,
                            double *mag_l, double *mag_r, const double *win, const double *fft_out_l, const double *fft_out_r, int cur_win, double eng_sr,
                            int layer_idx, double lfo_time, float tone_lfo, float mood_follow, float cur_mood, float base_tone_hz, float hpf_hz, int modal_sieve,
-                           int target_key, uint16_t scale_mask, float shimmer, float fifth, float sub_oct, uint32_t *rng, float *out_l, float *out_r,
-                           uint32_t ring_w_idx, uint32_t ring_mask, float *out_raw_mood) {
+                           int target_key, uint16_t scale_mask, float ref_a_hz, float shimmer, float fifth, float sub_oct, uint32_t *rng, float *out_l,
+                           float *out_r, uint32_t ring_w_idx, uint32_t ring_mask, float *out_raw_mood) {
     uint32_t hop = (uint32_t)(cur_win / 2);
     int bins = cur_win / 2 + 1;
     double bin_hz = eng_sr / (double)cur_win;
@@ -358,8 +360,8 @@ void ps_spectral_synth_hop(PsLayerWorker *w, fftw_plan fwd_l, fftw_plan fwd_r, f
     float m_dev = (ps_clampf(cur_mood, 0.0f, 1.0f) - 0.5f) * 2.0f * ps_clampf(mood_follow, 0.0f, 1.0f);
     float eff_tone = ps_clampf(base_tone_hz * lfo_mod * (1.0f + 0.35f * m_dev), 400.0f, 14000.0f);
     float eff_shimmer = ps_clampf(shimmer * (1.0f + 0.35f * m_dev), 0.0f, 1.0f);
-    ps_spectral_shape_and_rand(spec_l, spec_r, mag_l, mag_r, bins, bin_hz, eff_tone, hpf_hz, modal_sieve, target_key, scale_mask, eff_shimmer, fifth, sub_oct,
-                               rng);
+    ps_spectral_shape_and_rand(spec_l, spec_r, mag_l, mag_r, bins, bin_hz, eff_tone, hpf_hz, modal_sieve, target_key, scale_mask, ref_a_hz, eff_shimmer, fifth,
+                               sub_oct, rng);
 
     fftw_execute(inv_l);
     fftw_execute(inv_r);
@@ -373,6 +375,116 @@ void ps_spectral_synth_hop(PsLayerWorker *w, fftw_plan fwd_l, fftw_plan fwd_r, f
         uint32_t idx = (ring_mask != 0u) ? ((ring_w_idx + n) & ring_mask) : n;
         out_l[idx] = (float)ol;
         out_r[idx] = (float)or_v;
+    }
+}
+
+void ps_spectral_check_harm_xfade(PsLayerWorker *w, uint32_t hop, double eng_sr, int target_key, int scale_mode, int modal_sieve, float base_pitch,
+                                  float key_shift, float drift_semi) {
+    if (!w->harm_init) {
+        w->harm_init = 1;
+        w->last_target_key = target_key;
+        w->last_scale_mode = scale_mode;
+        w->last_modal_sieve = modal_sieve;
+        w->last_base_pitch = base_pitch;
+        w->last_key_shift = key_shift;
+        w->last_drift_semi = drift_semi;
+        return;
+    }
+    int pitch_changed = (fabsf(base_pitch - w->last_base_pitch) > 0.01f || fabsf(key_shift - w->last_key_shift) > 0.01f ||
+                         fabsf(drift_semi - w->last_drift_semi) > 0.01f);
+    int sieve_changed = (modal_sieve != w->last_modal_sieve) || (modal_sieve && (target_key != w->last_target_key || scale_mode != w->last_scale_mode));
+    if (pitch_changed || sieve_changed) {
+        if (w->xf_active && w->xf_len > 0u) {
+            double t_cur = (double)w->xf_pos / (double)w->xf_len;
+            if (t_cur > 1.0) {
+                t_cur = 1.0;
+            }
+            double g_old = cos(t_cur * M_PI * 0.5);
+            double g_new = sin(t_cur * M_PI * 0.5);
+            for (uint32_t n = 0; n < hop; n++) {
+                w->xf_ola_l[n] = w->xf_ola_l[n] * g_old + w->ola_l[n] * g_new;
+                w->xf_ola_r[n] = w->xf_ola_r[n] * g_old + w->ola_r[n] * g_new;
+            }
+        } else {
+            double *tmp_l = w->xf_ola_l;
+            double *tmp_r = w->xf_ola_r;
+            w->xf_ola_l = w->ola_l;
+            w->xf_ola_r = w->ola_r;
+            w->ola_l = tmp_l;
+            w->ola_r = tmp_r;
+        }
+        memset(w->ola_l, 0, (size_t)hop * sizeof(double));
+        memset(w->ola_r, 0, (size_t)hop * sizeof(double));
+        w->xf_target_key = w->last_target_key;
+        w->xf_scale_mask = PS_SCALE_MASKS[w->last_scale_mode];
+        w->xf_modal_sieve = w->last_modal_sieve;
+        w->xf_base_pitch = w->last_base_pitch;
+        w->xf_key_shift = w->last_key_shift;
+        w->xf_drift_semi = w->last_drift_semi;
+        w->xf_pos = 0u;
+        w->xf_len = (uint32_t)llround(2.5 * eng_sr);
+        if (w->xf_len < hop) {
+            w->xf_len = hop;
+        }
+        w->xf_active = 1;
+    }
+    w->last_target_key = target_key;
+    w->last_scale_mode = scale_mode;
+    w->last_modal_sieve = modal_sieve;
+    w->last_base_pitch = base_pitch;
+    w->last_key_shift = key_shift;
+    w->last_drift_semi = drift_semi;
+}
+
+void ps_spectral_render_hop(PsLayerWorker *w, fftw_plan fwd_l, fftw_plan fwd_r, fftw_plan inv_l, fftw_plan inv_r, fftw_complex *spec_l, fftw_complex *spec_r,
+                            double *mag_l, double *mag_r, const double *win, double *fft_in_l, double *fft_in_r, const double *xf_in_l, const double *xf_in_r,
+                            const double *fft_out_l, const double *fft_out_r, float *xf_old_l, float *xf_old_r, float *xf_new_l, float *xf_new_r, int cur_win,
+                            double eng_sr, int layer_idx, double lfo_time, float tone_lfo, float mood_follow, float cur_mood, float base_tone_hz, float hpf_hz,
+                            int modal_sieve, int target_key, uint16_t scale_mask, float ref_a_hz, float shimmer, float fifth, float sub_oct, uint32_t *rng,
+                            float *out_l, float *out_r, uint32_t ring_w_idx, uint32_t ring_mask, float *out_raw_mood) {
+    if (!w->xf_active) {
+        ps_spectral_synth_hop(w, fwd_l, fwd_r, inv_l, inv_r, spec_l, spec_r, mag_l, mag_r, win, fft_out_l, fft_out_r, cur_win, eng_sr, layer_idx, lfo_time,
+                              tone_lfo, mood_follow, cur_mood, base_tone_hz, hpf_hz, modal_sieve, target_key, scale_mask, ref_a_hz, shimmer, fifth, sub_oct,
+                              rng, out_l, out_r, ring_w_idx, ring_mask, out_raw_mood);
+        return;
+    }
+
+    uint32_t hop = (uint32_t)(cur_win / 2);
+    ps_spectral_synth_hop(w, fwd_l, fwd_r, inv_l, inv_r, spec_l, spec_r, mag_l, mag_r, win, fft_out_l, fft_out_r, cur_win, eng_sr, layer_idx, lfo_time,
+                          tone_lfo, mood_follow, cur_mood, base_tone_hz, hpf_hz, modal_sieve, target_key, scale_mask, ref_a_hz, shimmer, fifth, sub_oct, rng,
+                          xf_new_l, xf_new_r, 0u, 0u, out_raw_mood);
+
+    memcpy(fft_in_l, xf_in_l, (size_t)cur_win * sizeof(double));
+    memcpy(fft_in_r, xf_in_r, (size_t)cur_win * sizeof(double));
+    double *save_ola_l = w->ola_l;
+    double *save_ola_r = w->ola_r;
+    w->ola_l = w->xf_ola_l;
+    w->ola_r = w->xf_ola_r;
+    ps_spectral_synth_hop(w, fwd_l, fwd_r, inv_l, inv_r, spec_l, spec_r, mag_l, mag_r, win, fft_out_l, fft_out_r, cur_win, eng_sr, layer_idx, lfo_time,
+                          tone_lfo, mood_follow, cur_mood, base_tone_hz, hpf_hz, w->xf_modal_sieve, w->xf_target_key, w->xf_scale_mask, ref_a_hz, shimmer,
+                          fifth, sub_oct, rng, xf_old_l, xf_old_r, 0u, 0u, NULL);
+    w->ola_l = save_ola_l;
+    w->ola_r = save_ola_r;
+
+    uint32_t pos = w->xf_pos;
+    uint32_t len = w->xf_len;
+    for (uint32_t n = 0; n < hop; n++) {
+        uint32_t idx = (ring_mask != 0u) ? ((ring_w_idx + n) & ring_mask) : n;
+        if (pos < len) {
+            double t = (double)pos / (double)len;
+            float g_old = cosf((float)(t * M_PI * 0.5));
+            float g_new = sinf((float)(t * M_PI * 0.5));
+            out_l[idx] = xf_old_l[n] * g_old + xf_new_l[n] * g_new;
+            out_r[idx] = xf_old_r[n] * g_old + xf_new_r[n] * g_new;
+            pos++;
+        } else {
+            out_l[idx] = xf_new_l[n];
+            out_r[idx] = xf_new_r[n];
+        }
+    }
+    w->xf_pos = pos;
+    if (w->xf_pos >= w->xf_len) {
+        w->xf_active = 0;
     }
 }
 
@@ -510,6 +622,7 @@ void *ps_worker_thread_fn(void *arg) {
             scale_mode = PS_SCALE_MINOR;
         }
         int modal_sieve = atomic_load_explicit(&p->modal_sieve, memory_order_relaxed) ? 1 : 0;
+        float ref_a_hz = ps_clampf(atomic_load_explicit(&p->ref_a_hz, memory_order_relaxed), 415.0f, 466.0f);
         int randomize = atomic_load_explicit(&p->randomize, memory_order_relaxed) ? 1 : 0;
         uint16_t scale_mask = PS_SCALE_MASKS[scale_mode];
 
@@ -545,8 +658,8 @@ void *ps_worker_thread_fn(void *arg) {
             atomic_store_explicit(&lp->ui_drift_semi, drift_semi, memory_order_relaxed);
 
             float stretch = ps_clampf(atomic_load_explicit(&lp->stretch, memory_order_relaxed), 1.0f, 100.0f);
-            float base_pitch = ps_clampf(atomic_load_explicit(&lp->pitch_semi, memory_order_relaxed), -12.0f, 12.0f);
             int key_lock = atomic_load_explicit(&lp->key_lock, memory_order_relaxed);
+            float base_pitch = ps_effective_layer_pitch(atomic_load_explicit(&lp->pitch_semi, memory_order_relaxed), key_lock);
             int det_pc = atomic_load_explicit(&lp->ui_detected_pc, memory_order_relaxed);
             float key_shift = (key_lock && det_pc >= 0) ? (float)ps_shortest_key_shift(det_pc, target_key) : 0.0f;
             float total_pitch = ps_clampf(base_pitch + key_shift + drift_semi, -24.0f, 24.0f);
@@ -583,70 +696,20 @@ void *ps_worker_thread_fn(void *arg) {
                     new_src_started = 1;
                 }
 
-                if (!w->harm_init) {
-                    w->harm_init = 1;
-                    w->last_target_key = target_key;
-                    w->last_scale_mode = scale_mode;
-                    w->last_modal_sieve = modal_sieve;
-                    w->last_key_shift = key_shift;
-                    w->last_drift_semi = drift_semi;
-                } else {
-                    int pitch_changed = (fabsf(key_shift - w->last_key_shift) > 0.01f || fabsf(drift_semi - w->last_drift_semi) > 0.01f);
-                    int sieve_changed = (modal_sieve != w->last_modal_sieve) ||
-                                        (modal_sieve && (target_key != w->last_target_key || scale_mode != w->last_scale_mode));
-                    if (pitch_changed || sieve_changed) {
-                        if (w->xf_active && w->xf_len > 0u) {
-                            double t_cur = (double)w->xf_pos / (double)w->xf_len;
-                            if (t_cur > 1.0) {
-                                t_cur = 1.0;
-                            }
-                            double g_old = cos(t_cur * M_PI * 0.5);
-                            double g_new = sin(t_cur * M_PI * 0.5);
-                            for (uint32_t n = 0; n < hop; n++) {
-                                w->xf_ola_l[n] = w->xf_ola_l[n] * g_old + w->ola_l[n] * g_new;
-                                w->xf_ola_r[n] = w->xf_ola_r[n] * g_old + w->ola_r[n] * g_new;
-                            }
-                        } else {
-                            double *tmp_l = w->xf_ola_l;
-                            double *tmp_r = w->xf_ola_r;
-                            w->xf_ola_l = w->ola_l;
-                            w->xf_ola_r = w->ola_r;
-                            w->ola_l = tmp_l;
-                            w->ola_r = tmp_r;
-                        }
-                        memset(w->ola_l, 0, (size_t)hop * sizeof(double));
-                        memset(w->ola_r, 0, (size_t)hop * sizeof(double));
-                        w->xf_target_key = w->last_target_key;
-                        w->xf_scale_mask = PS_SCALE_MASKS[w->last_scale_mode];
-                        w->xf_modal_sieve = w->last_modal_sieve;
-                        w->xf_key_shift = w->last_key_shift;
-                        w->xf_drift_semi = w->last_drift_semi;
-                        w->xf_pos = 0u;
-                        w->xf_len = (uint32_t)llround(2.5 * eng_sr);
-                        if (w->xf_len < hop) {
-                            w->xf_len = hop;
-                        }
-                        w->xf_active = 1;
-                    }
-                    w->last_target_key = target_key;
-                    w->last_scale_mode = scale_mode;
-                    w->last_modal_sieve = modal_sieve;
-                    w->last_key_shift = key_shift;
-                    w->last_drift_semi = drift_semi;
-                }
+                ps_spectral_check_harm_xfade(w, hop, eng_sr, target_key, scale_mode, modal_sieve, base_pitch, key_shift, drift_semi);
 
                 if (w->xf_active) {
                     double saved_pos = w->read_pos;
                     int saved_dir = w->read_dir;
-                    float xf_pitch = ps_clampf(base_pitch + w->xf_key_shift + w->xf_drift_semi, -24.0f, 24.0f);
-                    ps_spectral_fill_window(w, ls->src_l, ls->src_r, ls->src_frames, ls->src_sr, eng_sr, cur_win, xf_pitch, stretch, freeze,
-                                            ping_pong, seek, trim_start, trim_end, win, xf_in_l, xf_in_r);
+                    float xf_pitch = ps_clampf(w->xf_base_pitch + w->xf_key_shift + w->xf_drift_semi, -24.0f, 24.0f);
+                    ps_spectral_fill_window(w, ls->src_l, ls->src_r, ls->src_frames, ls->src_sr, eng_sr, cur_win, xf_pitch, stretch, freeze, ping_pong, seek,
+                                            trim_start, trim_end, win, xf_in_l, xf_in_r);
                     w->read_pos = saved_pos;
                     w->read_dir = saved_dir;
                 }
 
-                float pos_norm = ps_spectral_fill_window(w, ls->src_l, ls->src_r, ls->src_frames, ls->src_sr, eng_sr, cur_win, total_pitch, stretch,
-                                                         freeze, ping_pong, seek, trim_start, trim_end, win, fft_in_l, fft_in_r);
+                float pos_norm = ps_spectral_fill_window(w, ls->src_l, ls->src_r, ls->src_frames, ls->src_sr, eng_sr, cur_win, total_pitch, stretch, freeze,
+                                                         ping_pong, seek, trim_start, trim_end, win, fft_in_l, fft_in_r);
                 atomic_store_explicit(&lp->ui_pos_norm, pos_norm, memory_order_relaxed);
             }
             pthread_mutex_unlock(&ls->src_lock);
@@ -661,47 +724,10 @@ void *ps_worker_thread_fn(void *arg) {
             }
 
             float raw_mood = 0.0f;
-            if (!w->xf_active) {
-                ps_spectral_synth_hop(w, fwd_l, fwd_r, inv_l, inv_r, spec_l, spec_r, mag_l, mag_r, win, fft_out_l, fft_out_r, cur_win, eng_sr, l,
-                                      lfo_time, tone_lfo, mood_follow, smooth_mood, base_tone_hz, hpf_hz, modal_sieve, target_key, scale_mask, shimmer, fifth,
-                                      sub_oct, &rng, eng->ring_l[l], eng->ring_r[l], w_idx, PS_RING_MASK, &raw_mood);
-            } else {
-                ps_spectral_synth_hop(w, fwd_l, fwd_r, inv_l, inv_r, spec_l, spec_r, mag_l, mag_r, win, fft_out_l, fft_out_r, cur_win, eng_sr, l,
-                                      lfo_time, tone_lfo, mood_follow, smooth_mood, base_tone_hz, hpf_hz, modal_sieve, target_key, scale_mask, shimmer, fifth,
-                                      sub_oct, &rng, xf_new_l, xf_new_r, 0u, 0u, &raw_mood);
-
-                memcpy(fft_in_l, xf_in_l, (size_t)cur_win * sizeof(double));
-                memcpy(fft_in_r, xf_in_r, (size_t)cur_win * sizeof(double));
-                double *save_ola_l = w->ola_l;
-                double *save_ola_r = w->ola_r;
-                w->ola_l = w->xf_ola_l;
-                w->ola_r = w->xf_ola_r;
-                ps_spectral_synth_hop(w, fwd_l, fwd_r, inv_l, inv_r, spec_l, spec_r, mag_l, mag_r, win, fft_out_l, fft_out_r, cur_win, eng_sr, l,
-                                      lfo_time, tone_lfo, mood_follow, smooth_mood, base_tone_hz, hpf_hz, w->xf_modal_sieve, w->xf_target_key, w->xf_scale_mask,
-                                      shimmer, fifth, sub_oct, &rng, xf_old_l, xf_old_r, 0u, 0u, NULL);
-                w->ola_l = save_ola_l;
-
-                uint32_t pos = w->xf_pos;
-                uint32_t len = w->xf_len;
-                for (uint32_t n = 0; n < hop; n++) {
-                    uint32_t idx = (w_idx + n) & PS_RING_MASK;
-                    if (pos < len) {
-                        double t = (double)pos / (double)len;
-                        float g_old = cosf((float)(t * M_PI * 0.5));
-                        float g_new = sinf((float)(t * M_PI * 0.5));
-                        eng->ring_l[l][idx] = xf_old_l[n] * g_old + xf_new_l[n] * g_new;
-                        eng->ring_r[l][idx] = xf_old_r[n] * g_old + xf_new_r[n] * g_new;
-                        pos++;
-                    } else {
-                        eng->ring_l[l][idx] = xf_new_l[n];
-                        eng->ring_r[l][idx] = xf_new_r[n];
-                    }
-                }
-                w->xf_pos = pos;
-                if (w->xf_pos >= w->xf_len) {
-                    w->xf_active = 0;
-                }
-            }
+            ps_spectral_render_hop(w, fwd_l, fwd_r, inv_l, inv_r, spec_l, spec_r, mag_l, mag_r, win, fft_in_l, fft_in_r, xf_in_l, xf_in_r, fft_out_l,
+                                   fft_out_r, xf_old_l, xf_old_r, xf_new_l, xf_new_r, cur_win, eng_sr, l, lfo_time, tone_lfo, mood_follow, smooth_mood,
+                                   base_tone_hz, hpf_hz, modal_sieve, target_key, scale_mask, ref_a_hz, shimmer, fifth, sub_oct, &rng, eng->ring_l[l],
+                                   eng->ring_r[l], w_idx, PS_RING_MASK, &raw_mood);
             if (!lmute) {
                 mood_sum += raw_mood;
                 mood_cnt++;
